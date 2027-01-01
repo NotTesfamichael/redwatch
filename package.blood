@@ -1,0 +1,19 @@
+/// Redwatch keeps running Docker containers on the newest version of their image.
+Package {
+    name: "redwatch"
+    version: "0.2.0"
+    toolchain: "0.0.30"
+    src: "src"
+    entry: "redwatch.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

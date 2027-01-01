@@ -1,0 +1,115 @@
+/// The HTTP API: `/v1/update` and `/v1/metrics`, both behind a bearer token.
+namespace redwatch
+
+@derive(Copy)
+pub struct Counters {
+    pub scanned: u64 = 0
+    pub updated: u64 = 0
+    pub failed: u64 = 0
+    /// Containers whose newer image was left alone.
+    pub available: u64 = 0
+    pub scans: u64 = 0
+}
+
+pub fn Counters.add(mut c: Counters, r: Report) {
+    c.scanned = r.scanned()
+    c.updated = r.count(.Updated) + r.count(.Stale)
+    c.failed = r.count(.Failed)
+    c.available = r.count(.Stale)
+    c.scans += 1
+}
+
+/// Prometheus text.
+pub fn Counters.text(c: Counters) -> str {
+    let out = ""
+    let rows = [
+        ("redwatch_containers_scanned", "gauge", "Containers looked at in the last session", c.scanned),
+        ("redwatch_containers_updated", "gauge", "Containers updated, or with an update available, in the last session", c.updated),
+        ("redwatch_containers_failed", "gauge", "Containers whose update failed in the last session", c.failed),
+        ("redwatch_containers_update_available", "gauge", "Containers left alone although a newer image exists", c.available),
+        ("redwatch_scans_total", "counter", "Sessions since the start", c.scans),
+    ]
+    for (name, kind, help, value) in rows { out.push("# HELP $name $help\n# TYPE $name $kind\n$name $value\n") }
+    out
+}
+
+pub fn token_matches(given: Option<str>, wanted: str) -> bool {
+    if given is .Some(t) { !wanted.is_empty() && std.crypto.ct_eq(std.bytes.of_str(t), std.bytes.of_str(wanted)) } else { false }
+}
+
+/// The images in `?image=a,b&image=c`.
+pub fn images_in(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in query.split("&") {
+        if cut(pair, "=") is .Some((key, value)) {
+            if key == "image" {
+                for image in words([decoded(value)], true) { out.push(image.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// Runs sessions and remembers how they went.
+pub service Watch {
+    /// One session, over every watched container or only those running one of `images`.
+    fn check(images: Vec<str>) -> Report fails { DockerError };
+    fn counters() -> Counters;
+}
+
+priv fn open_counters() -> std.sync.Shared<std.sync.Mutex<Counters>> { std.sync.Shared.new_mutex<Counters>(Counters {}) }
+
+priv fn open_broken() -> std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>> { std.sync.Shared.new_mutex<Vec<(str, str)>>([]) }
+
+pub layer Watch.Live(f: Filter, o: Options, n: Notifier): Watch
+    needs { Docker, Registry, Keychain, Mailer, http.Client, std.Log, std.sys.Clock } {
+    let broken: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>> = open_broken()
+    let counters_store: std.sync.Shared<std.sync.Mutex<Counters>> = open_counters()
+
+    fn check(images: Vec<str>) -> Report fails { DockerError } {
+        recover(f.scope_name)
+        // Asking for an image by name also tries a version that failed before.
+        let avoid: Vec<(str, str)> = if images.is_empty() { broken.with_mutex({ mut b => b.clone() }) } else { [] }
+        let r = run_session(Filter { images: images.clone(), ..f.clone() }, Options { avoid, ..o.clone() })?
+        for e in r.entries {
+            if e.broken_image { broken.with_mutex({ mut b => b.push((e.name.clone(), e.new_image.clone())) }) }
+        }
+        counters_store.with_mutex({ mut c => c.add(r) })
+        std.Log.info("Checked ${if r.scanned() == 1 { "1 container" } else { "${r.scanned()} containers" }}: ${r.count(.Updated)} updated, ${r.count(.Stale)} with an update available, ${r.count(.Failed)} failed, ${r.count(.Skipped)} skipped")
+        n.report(r)
+        r
+    }
+    fn counters() -> Counters { counters_store.with_mutex({ mut c => c }) }
+}
+
+const ROUTE_UPDATE: u32 = 1
+const ROUTE_METRICS: u32 = 2
+const ROUTE_UPDATE_POST: u32 = 3
+
+/// An update request is answered once its session is over, with the session's report.
+pub layer Api(token: str, updates: bool, metrics: bool): http.App needs { Watch, std.Log } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        if updates {
+            b.add(.Get, "/v1/update", ROUTE_UPDATE)?
+            b.add(.Post, "/v1/update", ROUTE_UPDATE_POST)?
+        }
+        if metrics { b.add(.Get, "/v1/metrics", ROUTE_METRICS)? }
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        if !token_matches(req.bearer(), token) { return http.Response.text(401, "a valid bearer token is needed\n") }
+        if req.route_id == ROUTE_METRICS {
+            return http.Response.text(200, Watch.counters().text()).with_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+        }
+        std.Log.info("An update was asked for over HTTP")
+        let images = images_in(std.text.from_utf8_lossy(req.query()))
+        let done: Result<Report, DockerError> = try Watch.check(images)
+        match done {
+            .Ok(r) => http.Response.text(200, r.json("", "").encode()).with_header("Content-Type", "application/json"),
+            .Err(e) => {
+                std.Log.error("The update could not run: ${e.message}")
+                http.Response.text(502, "${e.message}\n")
+            },
+        }
+    }
+}

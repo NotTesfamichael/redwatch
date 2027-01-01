@@ -1,0 +1,19 @@
+namespace redwatch
+
+priv fn box() -> Mailbox { Mailbox { host: "h", from: "a@x", to: ["b@x", "c@x"] } }
+
+test "a message carries any text and no smuggled headers" {
+    let t = mail_text(box(), "Hi\r\nBcc: evil@x", ".\r\nçava", std.time.Timestamp { ns: 0 }, "1")
+    assert t.contains("To: b@x, c@x\r\n") && t.contains("Date: Thu, 01 Jan 1970 00:00:00 +0000\r\n")
+    assert !t.contains("Bcc:") && !t.contains("\r\n.\r\n")
+    assert t.ends_with("\r\n\r\n${std.enc.base64_str(".\r\nçava", .Standard)}\r\n")
+}
+
+test "replies are complete at the last line" {
+    assert reply_code("250-a\r\n") is .None && reply_code("250-a\r\n250 ok\r\n") == Option.Some(250)
+    assert reply_code("220 hello") is .None && reply_code("") is .None && reply_code("354\r\n") == Option.Some(354)
+}
+
+test "addresses cannot hold commands" {
+    assert is_address("a@b.c") && !is_address("a") && !is_address("a@b>\r\nRCPT") && !is_address("a b@c")
+}

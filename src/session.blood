@@ -1,0 +1,533 @@
+/// One pass over the containers: find newer images, then swap each container for a new one.
+namespace redwatch
+
+@derive(Eq, Show, Copy)
+pub enum HeadWarning { Always, Auto, Never }
+
+pub struct Options {
+    pub cleanup: bool = false
+    pub no_pull: bool = false
+    pub no_restart: bool = false
+    pub monitor_only: bool = false
+    pub label_precedence: bool = false
+    pub rolling: bool = false
+    pub hooks: bool = false
+    pub remove_volumes: bool = false
+    pub include_stopped: bool = false
+    pub include_restarting: bool = false
+    pub revive_stopped: bool = false
+    pub run_once: bool = false
+    pub stop_timeout_s: u64 = 10
+    /// How old an image has to be before it is used.
+    pub cooldown_ms: u64 = 0
+    pub head_warning: HeadWarning = .Auto
+    /// How long a new container has to keep running before the old one is given up; 0 does not wait.
+    pub settle_ms: u64 = 5000
+    /// Containers and the image that broke each one. They wait for a different image.
+    pub avoid: Vec<(str, str)> = []
+}
+
+/// Logins for registries, from `REPO_USER`/`REPO_PASS` and Docker's `config.json`.
+pub struct Logins {
+    pub global: Login = Login {}
+    /// Restricts `global` to one registry host; empty uses it everywhere.
+    pub global_host: str = ""
+    pub config: std.json.Value = .Null
+}
+
+priv fn same_host(key: str, host: str) -> bool {
+    let bare = key.replace("https://", "").replace("http://", "")
+    let parts = bare.split("/")
+    let found = if parts[0] == "index.docker.io" || parts[0] == "registry-1.docker.io" { "docker.io" } else { parts[0].clone() }
+    found == host
+}
+
+/// Whether the login from the options is meant for this image.
+pub fn Logins.covers(l: Logins, image: Reference) -> bool {
+    !l.global.is_empty() && (l.global_host.is_empty() || same_host(l.global_host, image.domain))
+}
+
+pub fn Logins.find(l: Logins, image: Reference) -> Login {
+    if l.covers(image) { return l.global.clone() }
+    let auths = json.child(l.config, "auths")
+    for key in json.keys(auths) {
+        if !same_host(key, image.domain) { continue }
+        let entry = json.child(auths, key)
+        let identity = json.text(entry, "identitytoken")
+        if !identity.is_empty() { return Login { identity } }
+        let packed: Option<Vec<u8>> = try std.enc.base64_decode_vec(json.text(entry, "auth"), .Standard)
+        if packed is .Some(raw) {
+            let text = std.text.from_utf8_lossy(raw)
+            let cut: Option<u64> = try text.find(":")
+            if cut is .Some(at) {
+                let user = text[0..at].clone()
+                let password = text[at + 1..].clone()
+                return Login { user, password }
+            }
+        }
+        return Login { user: json.text(entry, "username"), password: json.text(entry, "password") }
+    }
+    Login {}
+}
+
+/// A container being replaced waits under this name. It holds the container's own ID, so a
+/// container a person named can never be mistaken for one.
+pub fn aside_name(name: str, id: str) -> str { "$name-redwatch-old-${short_id(id)}" }
+
+priv fn image_info(name: str) -> Option<std.json.Value> needs { Docker } { try Docker.inspect_image(name) }
+
+pub fn load(f: Filter, o: Options) -> Vec<Container> needs { Docker } fails { DockerError } {
+    let statuses: Vec<str> = ["running"]
+    if o.include_stopped {
+        statuses.push("created")
+        statuses.push("exited")
+    }
+    if o.include_restarting { statuses.push("restarting") }
+    let all: Vec<Container> = []
+    for id in Docker.list(statuses)? {
+        let found: Option<std.json.Value> = try Docker.inspect(id)
+        // It may have gone away since it was listed.
+        if found is .Some(info) { all.push(Container.from_inspect(info, image_info(json.text(info, "Image")))) }
+    }
+    let out: Vec<Container> = []
+    for c in all {
+        if f.accepts(c) { out.push(name_namespaces(c, all)) }
+    }
+    out
+}
+
+/// Docker reports `container:<id>`, and that ID is gone once the other container is replaced. The
+/// name stays.
+pub fn name_namespaces(c: Container, all: Vec<Container>) -> Container {
+    let out = c.clone()
+    for key in ["NetworkMode", "IpcMode", "PidMode"] {
+        let mode = json.text(c.host_config(), key)
+        if !mode.starts_with("container:") { continue }
+        let id = mode[10..].clone()
+        for other in all {
+            if other.id == id {
+                let host = json.with(out.host_config(), key, json.str_value("container:${other.name}"))
+                out.info = json.with(out.info, "HostConfig", host)
+            }
+        }
+    }
+    out
+}
+
+const KEPT: str = "redwatch.local/kept"
+
+/// Names the running image before a pull takes its name away. Without it, its defaults could no
+/// longer be told apart from the container's own settings.
+priv fn hold_image(c: Container) needs { Docker, std.Log } {
+    if Docker.keeps_unnamed() || c.image.is_none() { return }
+    let held: Result<(), DockerError> = try Docker.tag(c.image_id(), KEPT, short_id(c.image_id()))
+    if held is .Err(e) { std.Log.warn("Could not hold on to the image of ${c.name}: ${e.message}") }
+}
+
+priv fn release_image(id: str) needs { Docker, std.Log } {
+    if Docker.keeps_unnamed() { return }
+    let gone: Result<(), DockerError> = try Docker.remove_image("$KEPT:${short_id(id)}")
+    if gone is .Err(e) { if e.status != 404 { std.Log.debug("Could not release an old image: ${e.message}") } }
+}
+
+priv struct Skip { priv why: str }
+
+/// Downloads the newest image if the registry has one, and answers the image ID to run.
+priv fn newest_image(c: Container, o: Options) -> str
+    needs { Docker, Registry, Keychain, std.Log, std.sys.Clock } fails { Skip } {
+    if c.is_pinned() { fail Skip { why: "the image is pinned to exact content" } }
+    let name = c.image_name()
+    let image = Reference.parse(name) catch { _ => fail Skip { why: "$name is not a valid image name" } }
+    if !c.switched("no-pull", o.no_pull, o.label_precedence) {
+        let login = Keychain.login(image)
+        let known = if c.image is .Some(i) { json.texts(i, "RepoDigests") } else { [] }
+        let digest: str = Registry.digest(image, login) catch {
+            e => {
+                let text = "Could not ask the registry about $name, so Docker will pull it: ${e.message}"
+                let loud = match o.head_warning {
+                    .Always => true,
+                    .Never => false,
+                    // These two are known to answer, so silence there means something is wrong.
+                    .Auto => image.domain == "docker.io" || image.domain == "ghcr.io",
+                }
+                if loud && !known.is_empty() { std.Log.warn(text) } else { std.Log.debug(text) }
+                ""
+            },
+        }
+        if digest.is_empty() || !known.any({ d => d.ends_with("@$digest") }) {
+            std.Log.debug("Pulling $name")
+            hold_image(c)
+            Docker.pull(name, login.docker_header(image.domain)) catch {
+                e => {
+                    // An image no registry ever served was built here, and a newer build still counts.
+                    if !known.is_empty() { fail Skip { why: "could not pull the image: ${e.message}" } }
+                    std.Log.debug("$name looks like a local build: ${e.message}")
+                },
+            }
+        }
+    }
+    let info = Docker.inspect_image(name) catch { e => fail Skip { why: "could not read the image: ${e.message}" } }
+    let id = json.text(info, "Id")
+    if id == c.image_id() { release_image(id) }
+    if id != c.image_id() && o.cooldown_ms > 0 {
+        let created: Option<std.time.Timestamp> = try std.time.parse_rfc3339(json.text(info, "Created"))
+        if created is .Some(at) {
+            let age_ms = (std.sys.Clock.wall().ns - at.ns) / 1_000_000
+            // A date far in the future is a mistake, and waiting for it would never end.
+            if age_ms < o.cooldown_ms.to_i64() && age_ms > -86_400_000 {
+                std.Log.info("A new $name is ${human_duration((if age_ms > 0 { age_ms } else { 0 }).to_u64() / 1000)} old, so ${c.name} waits")
+                return c.image_id()
+            }
+        }
+    }
+    id
+}
+
+priv fn hook(c: Container, id: str, key: str, timeout_min: u64) -> i64 needs { Docker, std.Log } fails { DockerError } {
+    let command = c.label("lifecycle.$key") ?? ""
+    if command.is_empty() { return 0 }
+    std.Log.info("Running the $key command in ${c.name}")
+    let done = Docker.exec(id, command, timeout_min)?
+    if !done.output.is_empty() { std.Log.info("${c.name}: ${done.output}") }
+    done.exit_code
+}
+
+priv fn hook_minutes(c: Container, key: str) -> u64 {
+    let n: Option<u64> = try std.num.parse_u64(c.label("lifecycle.$key-timeout") ?? "1")
+    n ?? 1
+}
+
+/// The check commands run in every watched container; a failure is only worth a line in the log.
+priv fn run_checks(f: Filter, o: Options, key: str) needs { Docker, std.Log } {
+    let cs: Vec<Container> = load(f, o) catch {
+        e => {
+            std.Log.warn("The $key commands could not run: ${e.message}")
+            return
+        },
+    }
+    for c in cs {
+        if !c.is_running() { continue }
+        let code: Result<i64, DockerError> = try hook(c, c.id, key, 1)
+        match code {
+            .Ok(0) => (),
+            .Ok(n) => std.Log.warn("The $key command in ${c.name} ended with code $n"),
+            .Err(e) => std.Log.warn("The $key command in ${c.name} failed: ${e.message}"),
+        }
+    }
+}
+
+pub fn run_session(f: Filter, o: Options) -> Report
+    needs { Docker, Registry, Keychain, std.Log, std.sys.Clock } fails { DockerError } {
+    if o.hooks { run_checks(f, o, "pre-check") }
+    let cs = load(f, o)?
+    let report = Report {}
+    for i in 0..cs.len() {
+        let c = cs[i].clone()
+        let e = Entry { id: c.id.clone(), name: c.name.clone(), image: c.image_name(), old_image: c.image_id(), new_image: c.image_id() }
+        let found: Result<str, Skip> = try newest_image(c, o)
+        match found {
+            .Err(s) => {
+                e.state = .Skipped
+                e.error = s.why.clone()
+                if c.is_pinned() { std.Log.debug("Skipping ${c.name}: ${s.why}") } else { std.Log.warn("Skipping ${c.name}: ${s.why}") }
+            },
+            .Ok(id) => if id != c.image_id() {
+                e.new_image = id.clone()
+                std.Log.info("Found a new ${e.image} for ${c.name}: ${short_id(id)}")
+                let blocked = if c.is_self() { self_update_blocker(c, o) } else { c.verify() }
+                let broke = o.avoid.any({ a => a.0 == c.name && a.1 == id })
+                if c.switched("monitor-only", o.monitor_only, o.label_precedence) { e.state = .Stale }
+                else if broke {
+                    e.state = .Skipped
+                    e.error = "this version did not run before, so it waits for the next one"
+                    std.Log.info("Skipping ${c.name}: ${e.error}")
+                }
+                else if blocked is .Some(why) {
+                    e.state = .Skipped
+                    e.error = why.clone()
+                    std.Log.warn("Skipping ${c.name}: $why")
+                } else {
+                    e.state = .Updated
+                    cs[i].stale = true
+                }
+            },
+        }
+        report.entries.push(e)
+    }
+
+    let order = restart_order(cs) catch {
+        loop_at => {
+            std.Log.error("Nothing was updated, because ${loop_at.name} depends on itself through other containers")
+            for i in 0..cs.len() {
+                if cs[i].stale {
+                    report.entries[i].state = .Failed
+                    report.entries[i].error = "its dependencies form a loop"
+                }
+            }
+            return report
+        },
+    }
+
+    // Hooks may veto an update, so all of them run before anything stops.
+    if o.hooks { ask_hooks(mut cs, mut report, order, o) }
+    mark_linked(mut cs, order)
+    for i in order {
+        if !cs[i].linked { continue }
+        let held = cs[i].switched("monitor-only", o.monitor_only, o.label_precedence)
+        if held || cs[i].is_self() || cs[i].verify().is_some() || report.entries[i].state == .Skipped { cs[i].linked = false }
+        else { report.entries[i].state = .Restarted }
+    }
+
+    if !o.rolling {
+        for k in 0..order.len() {
+            let c = cs[order[order.len() - 1 - k]].clone()
+            // Only containers that need each other stop together; the others stay up until their turn.
+            let tied = cs.any({ x => x.to_restart() && (x.depends_on(c) || c.depends_on(x)) })
+            // One that removes itself on stop has to be swapped in a single step.
+            if tied && c.to_restart() && c.is_running() && !c.is_self() && !c.auto_removes() {
+                std.Log.info("Stopping ${c.name}")
+                let stopped: Result<(), DockerError> = try stop(c, o)
+                if stopped is .Err(e) { std.Log.warn("Could not stop ${c.name}: ${e.message}") }
+            }
+        }
+    }
+    for i in order {
+        if !cs[i].to_restart() { continue }
+        let c = cs[i].clone()
+        let done: Result<(), DockerError> = try { if o.no_restart { retire(c, o)? } else { swap(c, o)? } }
+        if done is .Err(e) {
+            report.entries[i].state = .Failed
+            report.entries[i].error = e.message.clone()
+            report.entries[i].broken_image = e.broken_image
+            std.Log.error("Could not update ${c.name}: ${e.message}")
+        }
+    }
+
+    for e in report.entries {
+        let in_use = report.entries.any({ x => x.old_image == e.old_image && x.state != .Updated })
+        if e.state == .Updated && !in_use { release_image(e.old_image) }
+    }
+    if o.cleanup { clean_images(report) }
+    if o.hooks { run_checks(f, o, "post-check") }
+    report
+}
+
+/// Exit code 75 means "not now".
+priv fn ask_hooks(mut cs: Vec<Container>, mut report: Report, order: Vec<u64>, o: Options) needs { Docker, std.Log } {
+    let plan: Vec<Container> = cs.clone()
+    mark_linked(mut plan, order)
+    for i in order {
+        let c = plan[i].clone()
+        if !c.to_restart() || !c.is_running() || c.switched("monitor-only", o.monitor_only, o.label_precedence) { continue }
+        let why = ""
+        let state: State = .Failed
+        let code: Result<i64, DockerError> = try hook(c, c.id, "pre-update", hook_minutes(c, "pre-update"))
+        match code {
+            .Ok(0) => continue,
+            .Ok(75) => {
+                state = .Skipped
+                why = "its pre-update command asked to wait (exit code 75)"
+            },
+            .Ok(n) => why = "its pre-update command ended with code $n",
+            .Err(e) => why = "its pre-update command failed: ${e.message}",
+        }
+        std.Log.warn("Leaving ${c.name} as it is: $why")
+        cs[i].stale = false
+        report.entries[i].state = state
+        report.entries[i].error = why
+    }
+}
+
+/// The new instance has to start while the old one still runs, which two cases rule out.
+priv fn self_update_blocker(c: Container, o: Options) -> Option<str> {
+    if o.run_once { return .Some("a single run does not replace Redwatch itself") }
+    if o.no_restart { return .Some("Redwatch does not remove itself") }
+    if !json.keys(json.child(c.host_config(), "PortBindings")).is_empty() {
+        return .Some("Redwatch cannot replace itself while it publishes a port; pull and recreate it by hand")
+    }
+    c.verify()
+}
+
+priv fn stop(c: Container, o: Options) needs { Docker } fails { DockerError } {
+    Docker.stop(c.id, c.label("stop-signal") ?? "", o.stop_timeout_s)?
+}
+
+/// Stops and removes a container that something else, such as systemd, starts again.
+priv fn retire(c: Container, o: Options) needs { Docker, std.Log } fails { DockerError } {
+    if c.is_running() { stop(c, o)? }
+    discard_old(c, o)
+}
+
+priv fn discard_old(c: Container, o: Options) needs { Docker, std.Log } {
+    let gone: Result<(), DockerError> = try Docker.remove(c.id, o.remove_volumes)
+    match gone {
+        // 404 is already gone, 409 is on its way out.
+        .Err(e) => if e.status != 404 && e.status != 409 { std.Log.warn("Could not remove the old ${c.name}: ${e.message}") },
+        .Ok(_) => (),
+    }
+}
+
+/// Creates the replacement under the container's name, joined to its networks but not started.
+priv fn create_replacement(c: Container, o: Options) -> str needs { Docker, std.Log } fails { DockerError } {
+    let ends = create_endpoints(c)
+    let names = json.keys(ends)
+    if Docker.joins_many() || names.len() < 2 {
+        return Docker.create(c.name, create_body(c, ends, !o.remove_volumes))?
+    }
+    // Older engines take one network at creation, and it has to be the container's main one.
+    let mode = json.text(c.host_config(), "NetworkMode")
+    let first = if names.contains(mode) { mode } else { names[0].clone() }
+    let one = json.with(json.empty_object(), first, json.child(ends, first))
+    let id = Docker.create(c.name, create_body(c, one, !o.remove_volumes))?
+    for name in names {
+        if name == first { continue }
+        Docker.connect(name, id, json.child(ends, name)) catch {
+            e => {
+                undo_create(id)
+                fail e
+            },
+        }
+    }
+    id
+}
+
+priv fn undo_create(id: str) needs { Docker, std.Log } {
+    let gone: Result<(), DockerError> = try Docker.remove(id, false)
+    if gone is .Err(e) { std.Log.error("Could not remove the failed replacement ${short_id(id)}: ${e.message}") }
+}
+
+/// Replaces `c`. The old container is set aside, not removed, until its replacement has started; if
+/// anything goes wrong it gets its name back and runs again.
+pub fn swap(c: Container, o: Options) needs { Docker, std.Log, std.sys.Clock } fails { DockerError } {
+    let was_running = c.is_running() || c.is_restarting()
+    let new_id = ""
+    let made: Result<(), DockerError> = try {
+        Docker.rename(c.id, aside_name(c.name, c.id))?
+        std.Log.info("Creating ${c.name}")
+        new_id = create_replacement(c, o)?
+        if !c.is_self() && was_running { stop(c, o)? }
+        if was_running || o.revive_stopped {
+            std.Log.info("Starting ${c.name}")
+            Docker.start(new_id) catch { e => fail DockerError { broken_image: true, ..e } }
+            if !c.is_self() && !c.auto_removes() { settle(new_id, c, o)? }
+        }
+    }
+    if made is .Err(e) {
+        if !new_id.is_empty() { undo_create(new_id) }
+        fail DockerError { status: e.status, message: "${e.message}; ${restore(c, was_running)}", broken_image: e.broken_image }
+    }
+    // The new instance removes the old one, which is this very process.
+    if c.is_self() {
+        std.Log.info("The new Redwatch has started and will remove this one")
+        return
+    }
+    discard_old(c, o)
+    if o.hooks && was_running {
+        let code: Result<i64, DockerError> = try hook(c, new_id, "post-update", hook_minutes(c, "post-update"))
+        match code {
+            .Ok(0) => (),
+            .Ok(n) => std.Log.warn("The post-update command in ${c.name} ended with code $n"),
+            .Err(e) => std.Log.warn("The post-update command in ${c.name} failed: ${e.message}"),
+        }
+    }
+}
+
+/// How long this container is watched after it starts; its label wins over the option.
+pub fn settle_ms(c: Container, o: Options) -> u64 {
+    let own = c.label("settle-time") ?? ""
+    if own.is_empty() { return o.settle_ms }
+    parse_duration_ms(own) ?? o.settle_ms
+}
+
+/// Watches a new container for a moment. One that crashes or turns unhealthy has failed; one that
+/// finishes its work with exit code 0, or reports healthy, has not.
+priv fn settle(id: str, c: Container, o: Options) needs { Docker, std.sys.Clock } fails { DockerError } {
+    for _ in 0..(settle_ms(c, o) + 499) / 500 {
+        std.sys.Clock.sleep(std.time.Duration { ns: 500_000_000 })
+        let info = Docker.inspect(id)?
+        let state = json.child(info, "State")
+        let code: i64 = if state.get_view("ExitCode") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let restarts: i64 = if info.get_view("RestartCount") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let health = json.text(json.child(state, "Health"), "Status")
+        let why = if json.flag(state, "Restarting") || restarts > 0 { "the new version keeps crashing (exit code $code)" }
+            else if !json.flag(state, "Running") && code != 0 { "the new version stopped with exit code $code" }
+            else if health == "unhealthy" { "the new version reports that it is unhealthy" }
+            else { "" }
+        if !why.is_empty() { fail DockerError { status: 0, message: why, broken_image: true } }
+        if !json.flag(state, "Running") || health == "healthy" { return }
+    }
+}
+
+/// Puts the old container back and says how that went.
+priv fn restore(c: Container, was_running: bool) -> str needs { Docker } {
+    let back: Result<(), DockerError> = try {
+        // The rename itself may be what failed, and then the name never changed.
+        let now = json.text(Docker.inspect(c.id)?, "Name")
+        if now != "/${c.name}" { Docker.rename(c.id, c.name)? }
+        if was_running && !c.is_self() { Docker.start(c.id)? }
+    }
+    match back {
+        .Ok(_) => "the old container was restored",
+        .Err(e) => if c.auto_removes() { "the old container removed itself when it stopped, so it is gone" }
+            else { "the old container could not be restored either: ${e.message}" },
+    }
+}
+
+/// Finishes or undoes replacements that a crash or a reboot cut short.
+pub fn recover(scope_name: str) needs { Docker, std.Log } {
+    let ids: Vec<str> = Docker.list([]) catch { e => { std.Log.warn("Could not look for interrupted updates: ${e.message}"); return } }
+    for id in ids {
+        let seen: Option<std.json.Value> = try Docker.inspect(id)
+        if seen is .Some(info) {
+            let c = Container.from_inspect(info, .None)
+            let tail = aside_name("", c.id)
+            if !c.name.ends_with(tail) || c.name.len() == tail.len() { continue }
+            if !scope_name.is_empty() && c.scope_name() != scope_name { continue }
+            c.name = c.name[0..c.name.len() - tail.len()].clone()
+            let done: Result<(), DockerError> = try finish(c)
+            if done is .Err(e) { std.Log.error("Could not finish the interrupted update of ${c.name}: ${e.message}") }
+        }
+    }
+}
+
+priv fn status_of(info: std.json.Value) -> str { json.text(json.child(info, "State"), "Status") }
+
+priv fn finish(c: Container) needs { Docker, std.Log } fails { DockerError } {
+    let current: Result<std.json.Value, DockerError> = try Docker.inspect(c.name)
+    let status = ""
+    match current {
+        .Ok(info) => {
+            status = status_of(info)
+            // Only an instance that never managed to keep running gives way to the old one.
+            let failed = status == "created" || (c.is_self() && status != "running")
+            if !failed {
+                std.Log.info("Removing the previous ${c.name}")
+                if c.is_running() { Docker.stop(c.id, "", 10)? }
+                Docker.remove(c.id, false)?
+                return
+            }
+            std.Log.warn("An update of ${c.name} was interrupted, so the previous container returns")
+            Docker.remove(json.text(info, "Id"), false)?
+        },
+        .Err(e) => {
+            if e.status != 404 { fail e }
+            std.Log.warn("An update of ${c.name} was interrupted, so the previous container returns")
+        },
+    }
+    Docker.rename(c.id, c.name)?
+    if status_of(c.info) != "created" && !c.is_running() { Docker.start(c.id)? }
+}
+
+/// Removes images the updates left behind. Docker itself refuses while anything still uses one.
+priv fn clean_images(r: Report) needs { Docker, std.Log } {
+    let seen: Vec<str> = []
+    for e in r.entries {
+        if e.state != .Updated || seen.contains(e.old_image) { continue }
+        seen.push(e.old_image.clone())
+        let gone: Result<(), DockerError> = try Docker.remove_image(e.old_image)
+        match gone {
+            .Ok(_) => std.Log.info("Removed the old image ${short_id(e.old_image)}"),
+            .Err(x) => if x.status != 404 { std.Log.info("Kept the old image ${short_id(e.old_image)}: ${x.message}") },
+        }
+    }
+}

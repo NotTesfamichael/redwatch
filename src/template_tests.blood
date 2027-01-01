@@ -1,0 +1,41 @@
+namespace redwatch
+
+priv fn shows(src: str, data: str) -> str fails { TemplateError } {
+    Template.parse(src)?.render(std.json.Value.parse(data) ?? .Null)?
+}
+
+const DATA: str = r#"{"Title":"T","Report":{"Updated":[{"Name":"web","ID":"sha256:0123456789abcdef","Error":""},{"Name":"db","ID":"x","Error":"bad"}],"Failed":[]},"N":3}"#
+
+test "fields, loops and conditions" {
+    assert shows("{{.Title}}: {{len .Report.Updated}}", DATA)? == "T: 2"
+    assert shows("{{range .Report.Updated}}[{{.Name}} {{.ID.ShortID}}{{with .Error}} !{{.}}{{end}}]{{end}}", DATA)? == "[web 0123456789ab][db x !bad]"
+    assert shows("{{range .Report.Failed}}x{{else}}none{{end}}", DATA)? == "none"
+    assert shows("{{if .Report.Failed}}a{{else if eq .N 3}}b{{else}}c{{end}}", DATA)? == "b"
+    assert shows("{{if or .Report.Failed .Report.Updated}}y{{end}}{{if not .Title}}n{{end}}", DATA)? == "y"
+}
+
+test "trim marks, comments and quoted braces" {
+    assert shows("a  {{- /* note */ -}}  b {{- \"}}\" }} c", DATA)? == "ab}} c"
+}
+
+test "variables live in their block and the root stays at hand" {
+    assert shows("{{$$n := 1}}{{range $$i, $$u := .Report.Updated}}{{$$i}}{{$$u.Name}}{{$$.Title}}{{$$n = $$i}} {{end}}{{$$n}}", DATA)? == "0webT 1dbT 1"
+}
+
+test "pipelines and functions" {
+    assert shows("{{.Title | ToLower | printf \"%s-%03d|%-4s|%q\" \"x\" 7 \"ab\"}}", DATA)? == "x-007|ab  |\"t\""
+    assert shows("{{(index .Report.Updated 1).Name | ToUpper}} {{Title \"hello world\"}} {{print 1 2 \"a\"}} {{html \"<b>\"}}", DATA)? == "DB Hello World 1 2a &lt;b&gt;"
+    assert shows("{{if and (gt .N 2) (lt .N 4)}}in{{end}} {{slice .Title 0 1}} {{println .N}}", DATA)? == "in T 3\n"
+}
+
+test "a long template with trim marks gives clean text" {
+    let src = "{{- if .Report -}}\n  {{- with .Report -}}\n    {{- if ( or .Updated .Failed ) -}}\n{{len .Updated}} Updated, {{len .Failed}} Failed\n      {{- range .Updated}}\n- {{.Name}}\n      {{- end -}}\n    {{- end -}}\n  {{- end -}}\n{{- else -}}\nlog\n{{- end -}}"
+    assert shows(src, DATA)? == "2 Updated, 0 Failed\n- web\n- db"
+}
+
+test "mistakes are named" {
+    for bad in ["{{", "{{if .N}}", "{{end}}", "{{nope 1}}", "{{define \"x\"}}{{end}}", "{{.N 1}}", "{{.Nothing}}", "{{(.N}}", "{{$$x}}", "{{index .Report.Updated 9}}", "{{printf \"%z\" 1}}", "{{.a..b}}"] {
+        let got: Option<str> = try shows(bad, DATA)
+        assert got is .None
+    }
+}

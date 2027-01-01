@@ -1,0 +1,232 @@
+/// Email notifications over SMTP.
+namespace redwatch
+
+@derive(Eq, Show, Copy)
+pub enum MailSecurity {
+    /// TLS when the server offers it; without it, plain text unless there is a password to protect.
+    Auto,
+    /// TLS after a plain start, as on port 587.
+    StartTls,
+    /// TLS from the first byte, as on port 465.
+    Implicit,
+    /// Plain text.
+    Off,
+}
+
+@derive(Eq)
+pub struct Mailbox {
+    pub host: str
+    pub port: u16 = 25
+    pub user: str = ""
+    pub password: str = ""
+    pub from: str
+    pub to: Vec<str>
+    pub security: MailSecurity = .Auto
+}
+
+pub struct MailError { pub why: str }
+
+pub service Mailer {
+    fn send(m: Mailbox, title: str, text: str) fails { MailError };
+}
+
+/// Anything that could end a header line early is dropped.
+priv fn header_safe(s: str) -> str { s.replace("\r", " ").replace("\n", " ") }
+
+/// A bare address, fit for a mail command.
+pub fn is_address(s: str) -> bool {
+    if !s.contains("@") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= ' ' || b == '<' || b == '>' || b == ',' || b == 127 { return false }
+    }
+    true
+}
+
+priv fn wrapped(text: str) -> str {
+    let code = std.enc.base64_str(text, .Standard)
+    let out = ""
+    let i: u64 = 0
+    while i < code.len() {
+        let end = if i + 76 < code.len() { i + 76 } else { code.len() }
+        out.push("${code[i..end]}\r\n")
+        i = end
+    }
+    out
+}
+
+/// A header may hold at most 75 bytes per encoded word, so a long title takes several.
+priv fn encoded_title(title: str) -> str {
+    let rest = header_safe(title)
+    let out: Vec<str> = []
+    loop {
+        let end = if rest.len() < 42 { rest.len() } else { 42 }
+        while end < rest.len() && rest.byte(end) >= 128 && rest.byte(end) < 192 { end -= 1 }
+        out.push("=?UTF-8?B?${std.enc.base64_str(rest[0..end], .Standard)}?=")
+        if end == rest.len() { return std.text.join(out, "\r\n ") }
+        rest = rest[end..].clone()
+    }
+}
+
+/// The message, in base64 so that any text survives every server.
+pub fn mail_text(m: Mailbox, title: str, text: str, now: std.time.Timestamp, id: str) -> str {
+    let date = std.time.format_civil(std.time.at_offset(now, 0), "%a, %d %b %Y %H:%M:%S +0000")
+    let out = "From: Redwatch <${m.from}>\r\nTo: ${std.text.join(m.to, ", ")}\r\n"
+    out.push("Subject: ${encoded_title(title)}\r\n")
+    out.push("Date: $date\r\nMessage-ID: <$id@redwatch>\r\nAuto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\n")
+    out.push("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${wrapped(text)}")
+    out
+}
+
+/// The code of a complete reply, or nothing while more lines are due. `250-` continues, `250 ` ends.
+pub fn reply_code(text: str) -> Option<u64> {
+    if !text.ends_with("\n") { return .None }
+    let last = ""
+    for line in text.lines() {
+        if !line.is_empty() { last = line.clone() }
+    }
+    if last.len() < 3 || (last.len() > 3 && last.byte(3) != ' ') { return .None }
+    let n: Option<u64> = try std.num.parse_u64(last[0..3])
+    n
+}
+
+/// One connection. Exactly one list has an item: a plain socket, or openssl carrying it over TLS.
+priv struct Wire { priv plain: Vec<std.os.Fd>, priv secure: Vec<std.sys.IoChild> }
+
+priv fn Wire.close(move w: Wire) needs { std.sys.Net, std.sys.Process } {
+    let Wire { plain, secure } = move w
+    for fd in move plain { std.sys.Net.close_quiet(move fd) }
+    for child in move secure { child.abort() }
+}
+
+const REPLY_NS: u64 = 30_000_000_000
+
+priv fn Wire.say(mut w: Wire, line: str) needs { std.sys.Net } fails { MailError } {
+    let bytes = std.bytes.of_str(line)
+    let sent: Result<(), std.sys.IoError> = if w.plain.is_empty() { try w.secure[0].write_all(bytes) } else { try std.sys.Net.send(w.plain[0], bytes) }
+    if sent is .Err(_) { fail MailError { why: "the mail server closed the connection" } }
+}
+
+/// Reads one complete reply.
+priv fn Wire.hear(mut w: Wire) -> (u64, str) needs { std.sys.Net, std.sys.Clock } fails { MailError } {
+    let text = ""
+    let deadline = std.sys.Clock.now() + REPLY_NS
+    while std.sys.Clock.now() < deadline && text.len() < 65_536 {
+        let into = std.bytes.Bytes.new()
+        let got: Result<u64, std.sys.IoError> = if w.plain.is_empty() { try w.secure[0].read_stdout_within(mut into, REPLY_NS) }
+            else { try std.sys.Net.recv_upto(w.plain[0], mut into, 4096) }
+        match got {
+            .Ok(0) => {
+                let why = if w.plain.is_empty() { pipe_problem(stderr_of(mut w.secure[0])) } else { "the mail server closed the connection" }
+                fail MailError { why }
+            },
+            .Ok(_) => text.push(std.text.from_utf8_lossy(into.view_of())),
+            .Err(e) => if e.kind == .WouldBlock { std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }) }
+                else { fail MailError { why: "the mail server stopped answering" } },
+        }
+        if reply_code(text) is .Some(code) { return (code, text) }
+    }
+    fail MailError { why: "the mail server took too long to answer" }
+}
+
+priv fn Wire.expect(mut w: Wire, line: str, wanted: u64, what: str) needs { std.sys.Net, std.sys.Clock } fails { MailError } {
+    if !line.is_empty() { w.say(line)? }
+    let (code, text) = w.hear()?
+    if code / 100 != wanted { fail MailError { why: "the mail server refused $what: ${text.trim()}" } }
+}
+
+/// The dialogue after connecting. `greeted` is false when the server still has to say hello.
+priv fn converse(mut w: Wire, m: Mailbox, message: str, greeted: bool) needs { std.sys.Net, std.sys.Clock } fails { MailError } {
+    if !greeted { w.expect("", 2, "the connection")? }
+    w.say("EHLO redwatch\r\n")?
+    let (code, offers) = w.hear()?
+    if code / 100 != 2 { fail MailError { why: "the mail server refused the greeting" } }
+    if !m.user.is_empty() {
+        let plain = std.enc.base64_str("\0${m.user}\0${m.password}", .Standard)
+        let caps = std.text.ascii_upper_str(offers)
+        if caps.contains("LOGIN") && !caps.contains("PLAIN") {
+            w.expect("AUTH LOGIN\r\n", 3, "the login")?
+            w.expect("${std.enc.base64_str(m.user, .Standard)}\r\n", 3, "the login")?
+            w.expect("${std.enc.base64_str(m.password, .Standard)}\r\n", 2, "the login")?
+        } else { w.expect("AUTH PLAIN $plain\r\n", 2, "the login")? }
+    }
+    w.expect("MAIL FROM:<${m.from}>\r\n", 2, "the sender")?
+    for to in m.to { w.expect("RCPT TO:<$to>\r\n", 2, "the recipient $to")? }
+    w.expect("DATA\r\n", 3, "the message")?
+    w.expect("$message\r\n.\r\n", 2, "the message")?
+    // The message is accepted; a rude goodbye changes nothing.
+    let bye: Result<(), MailError> = try w.say("QUIT\r\n")
+    if bye is .Err(_) { return }
+}
+
+priv fn send_secure(m: Mailbox, message: str, upgrade: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { MailError } {
+    let child = open_pipe(m.host, m.port, TlsFiles {}, upgrade) catch { e => fail MailError { why: e.message } }
+    let w = Wire { plain: [], secure: [move child] }
+    // With STARTTLS, openssl has already read the greeting.
+    let done: Result<(), MailError> = try converse(mut w, m, message, upgrade)
+    Wire.close(move w)
+    done?
+}
+
+priv fn connect_plain(m: Mailbox) -> Wire needs { std.sys.Net, http.HostLookup } fails { MailError } {
+    let names = http.HostLookup.resolve(m.host) catch { _ => fail MailError { why: "could not find the mail server ${m.host}" } }
+    let addrs = std.sys.SocketAddr.from_dns(names, m.port) catch { _ => fail MailError { why: "could not find the mail server ${m.host}" } }
+    let why = "it has no address"
+    for addr in addrs {
+        let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 10, nsec: 0 })) catch {
+            e => {
+                why = "${e.kind}"
+                continue
+            },
+        }
+        // Without this a silent server could hold Redwatch up for ever.
+        std.sys.Net.set_nonblocking(fd, true) catch {
+            _ => {
+                std.sys.Net.close_quiet(move fd)
+                fail MailError { why: "could not prepare the connection" }
+            },
+        }
+        return Wire { plain: [move fd], secure: [] }
+    }
+    fail MailError { why: "could not connect to the mail server ${m.host}: $why" }
+}
+
+priv fn send_plain(m: Mailbox, message: str) needs { std.sys.Net, std.sys.Clock, std.sys.Process, http.HostLookup } fails { MailError } {
+    let w = connect_plain(m)?
+    let done: Result<(), MailError> = try converse(mut w, m, message, false)
+    Wire.close(move w)
+    done?
+}
+
+priv fn Wire.capabilities(mut w: Wire) -> str needs { std.sys.Net, std.sys.Clock } fails { MailError } {
+    w.expect("", 2, "the connection")?
+    w.say("EHLO redwatch\r\n")?
+    let (_, offers) = w.hear()?
+    w.say("QUIT\r\n")?
+    offers
+}
+
+/// Asks first, because openssl waits for an answer that never comes when a server has no STARTTLS.
+priv fn offers_tls(m: Mailbox) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process, http.HostLookup } fails { MailError } {
+    let w = connect_plain(m)?
+    let offers: Result<str, MailError> = try w.capabilities()
+    Wire.close(move w)
+    std.text.ascii_upper_str(offers?).contains("STARTTLS")
+}
+
+pub layer Mailer.Live: Mailer needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs, http.HostLookup } {
+    fn send(m: Mailbox, title: str, text: str) fails { MailError } { send_mail(m, title, text)? }
+}
+
+priv fn send_mail(m: Mailbox, title: str, text: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs, http.HostLookup } fails { MailError } {
+    let now = std.sys.Clock.wall()
+    let message = mail_text(m, title, text, now, "${now.ns}")
+    let implicit = m.security == .Implicit || (m.security == .Auto && m.port == 465)
+    if implicit { return send_secure(m, message, false)? }
+    if m.security == .Off { return send_plain(m, message)? }
+    if offers_tls(m)? { return send_secure(m, message, true)? }
+    if m.security == .StartTls { fail MailError { why: "the mail server does not offer TLS" } }
+    if !m.user.is_empty() { fail MailError { why: "the mail server does not offer TLS, and a password is not sent without it unless the address says encryption=None" } }
+    send_plain(m, message)?
+}

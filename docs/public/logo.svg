@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Redwatch">
+  <rect width="512" height="512" rx="104" fill="#e5304a"/>
+  <g fill="none" stroke="#0c0b0b" stroke-linecap="square">
+    <path stroke-width="34" d="M190 284 148 438M322 284 364 438"/>
+    <path stroke-width="22" d="M184 318 348 400M328 318 164 400"/>
+  </g>
+  <path fill="#0c0b0b" d="M256 56 392 138v30H120v-30zM152 168h208v84H152zM120 252h272v38H120z"/>
+  <path fill="#e5304a" d="M178 210q78-62 156 0-78 62-156 0z"/>
+  <circle cx="256" cy="210" r="20" fill="#0c0b0b"/>
+</svg>

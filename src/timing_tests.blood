@@ -1,0 +1,38 @@
+namespace redwatch
+
+priv fn next_of(spec: str, from: str, offset: i64 = 0) -> str fails { BadTiming, std.Malformed } {
+    let at = Timing.parse(spec)?.next(std.time.parse_rfc3339(from)?.ns, offset) ?? 0
+    std.time.format_rfc3339(std.time.Timestamp { ns: at })
+}
+
+test "durations" {
+    assert parse_duration_ms("10s")? == 10_000 && parse_duration_ms("1h30m")? == 5_400_000
+    assert parse_duration_ms("3d12h")? == 302_400_000 && parse_duration_ms("45")? == 45_000
+    for bad in ["", "5x", "s", "-1s", "99999999999999999999h"] { assert (try parse_duration_ms(bad)) is .Err(_) }
+}
+
+test "an interval counts from now" {
+    assert next_of("@every 24h", "2027-01-01T10:00:05Z")? == "2027-01-02T10:00:05Z"
+}
+
+test "six-field cron keeps its seconds" {
+    assert next_of("0 0 4 * * *", "2027-01-01T10:00:00Z")? == "2027-01-02T04:00:00Z"
+    assert next_of("30 * * * * *", "2027-01-01T10:00:10Z")? == "2027-01-01T10:00:30Z"
+    assert next_of("30 * * * * *", "2027-01-01T10:00:30Z")? == "2027-01-01T10:01:30Z"
+    assert next_of("*/20 * * * * *", "2027-01-01T10:00:20Z")? == "2027-01-01T10:00:40Z"
+}
+
+test "five fields, presets and a local zone work" {
+    assert next_of("0 4 * * *", "2027-01-01T10:00:00Z")? == "2027-01-02T04:00:00Z"
+    assert next_of("@daily", "2027-01-01T10:00:00Z")? == "2027-01-02T00:00:00Z"
+    assert next_of("0 4 * * *", "2026-12-31T23:00:00Z", 10_800)? == "2027-01-01T01:00:00Z"
+}
+
+test "bad schedules are refused" {
+    for bad in ["", "61 * * * * *", "nope", "@every 0s", "@every x", "* * *"] { assert (try Timing.parse(bad)) is .Err(_) }
+}
+
+test "durations read naturally" {
+    assert human_duration(0) == "0 seconds" && human_duration(3661) == "1 hour, 1 minute, 1 second"
+    assert human_duration(86400) == "24 hours"
+}

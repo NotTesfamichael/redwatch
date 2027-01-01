@@ -1,0 +1,251 @@
+namespace redwatch
+
+/// `name=content` for every container, such as `web=new-web`, with `!` when it is not running.
+priv fn summary() -> Vec<str> needs { FakeCtrl } {
+    let out: Vec<str> = []
+    for c in FakeCtrl.world().containers {
+        let name = json.text(c, "Name")
+        let mark = if status_of(c) == "running" { "" } else { "!" }
+        out.push("${name[1..]}=${json.text(c, "Image").replace("sha256:", "")}$mark")
+    }
+    out.sort()
+    out
+}
+
+priv fn ran(line: str) -> bool needs { FakeCtrl } { FakeCtrl.world().calls.contains(line) }
+
+priv fn call_at(line: str) -> u64 needs { FakeCtrl } {
+    let calls = FakeCtrl.world().calls
+    for i in 0..calls.len() {
+        if calls[i] == line { return i }
+    }
+    1_000_000
+}
+
+priv fn go(o: Options) -> Report needs { Docker, Registry } fails { DockerError } {
+    provide { std.Log.Null, std.sys.Clock.Fixed, OneLogin(Login {}) } { run_session(Filter {}, o)? }
+}
+
+priv fn tidy(scope_name: str) needs { Docker } { provide { std.Log.Null } { recover(scope_name) } }
+
+test "a container with a newer image is replaced and the rest stay" {
+    provide { SilentRegistry, FakeDocker(world([("web", "web", "{}", "{}"), ("db", "db", "{}", "{}")], ["web"])) } {
+        let r = go(Options { cleanup: true })?
+        assert summary() == ["db=old-db", "web=new-web"]
+        assert r.count(.Updated) == 1 && r.count(.Fresh) == 1 && r.scanned() == 2
+        assert ran("remove-image sha256:old-web") && !ran("remove-image sha256:old-db")
+    }
+}
+
+test "nothing is pulled when the registry's digest is already here" {
+    provide { UnchangedRegistry, FakeDocker(world([("web", "web", "{}", "{}")], ["web"])) } {
+        assert go(Options {})?.count(.Fresh) == 1 && !ran("pull web:latest")
+    }
+}
+
+test "every step that can fail leaves the old container running under its name" {
+    for broken in ["rename web", "create web", "stop web-redwatch-old-id-web", "start web"] {
+        for rolling in [true, false] {
+            let w = world([("web", "web", "{}", "{}")], ["web"])
+            w.broken = [broken.clone()]
+            provide { SilentRegistry, FakeDocker(move w) } {
+                let r = go(Options { rolling })?
+                assert summary() == ["web=old-web"]
+                assert r.count(.Failed) == 1 && r.entries[0].error.contains("the old container was restored")
+            }
+        }
+    }
+}
+
+test "a new version that crashes is undone and not tried again" {
+    let cases: Vec<(i64, State)> = [(1, State.Failed), (0, State.Updated)]
+    for (code, state) in cases {
+        let w = world([("web", "web", "{}", "{}")], ["web"])
+        w.ends = [("sha256:new-web", code)]
+        provide { SilentRegistry, FakeDocker(move w) } {
+            let r = go(Options {})?
+            assert r.count(state) == 1 && r.entries[0].broken_image == (code != 0)
+            assert summary() == [if code == 0 { "web=new-web!" } else { "web=old-web" }]
+            if code == 0 { continue }
+            let again = go(Options { avoid: [("web", "sha256:new-web")] })?
+            assert again.count(.Skipped) == 1 && summary() == ["web=old-web"]
+        }
+    }
+}
+
+test "containers that do not need each other are replaced one at a time" {
+    provide { SilentRegistry, FakeDocker(world([("a", "a", "{}", "{}"), ("b", "b", "{}", "{}")], ["a", "b"])) } {
+        assert go(Options {})?.count(.Updated) == 2
+        assert call_at("start a") < call_at("stop b-redwatch-old-id-b")
+    }
+}
+
+test "a label sets how long a container is watched" {
+    let c = sample("web", r#"{"Labels":{"redwatch.settle-time":"1m"}}"#)
+    assert settle_ms(c, Options {}) == 60_000 && settle_ms(sample("x"), Options { settle_ms: 7 }) == 7
+}
+
+test "dependents stop first, start last and are recreated" {
+    let specs: Vec<(str, str, str, str)> = [("app", "app", r#"{"redwatch.depends-on":"db"}"#, "{}"), ("db", "db", "{}", "{}")]
+    provide { SilentRegistry, FakeDocker(world(specs, ["db"])) } {
+        let r = go(Options {})?
+        assert summary() == ["app=old-app", "db=new-db"]
+        assert r.count(.Updated) == 1 && r.count(.Restarted) == 1
+        assert call_at("stop app") < call_at("stop db") && call_at("create db") < call_at("create app")
+    }
+}
+
+test "a container in another one's network follows it by name" {
+    let specs: Vec<(str, str, str, str)> = [("vpn", "vpn", "{}", "{}"), ("app", "app", "{}", r#"{"NetworkMode":"container:id-vpn"}"#)]
+    provide { SilentRegistry, FakeDocker(world(specs, ["vpn"])) } {
+        let r = go(Options {})?
+        assert r.count(.Restarted) == 1
+        for c in FakeCtrl.world().containers {
+            if json.text(c, "Name") == "/app" { assert json.text(json.child(c, "HostConfig"), "NetworkMode") == "container:vpn" }
+        }
+    }
+}
+
+test "monitoring only reports, and a label can ask for it" {
+    for (o, label) in [(Options { monitor_only: true }, "{}"), (Options {}, r#"{"redwatch.monitor-only":"true"}"#)] {
+        provide { SilentRegistry, FakeDocker(world([("web", "web", label.clone(), "{}")], ["web"])) } {
+            assert go(o)?.count(.Stale) == 1 && summary() == ["web=old-web"] && !ran("stop web")
+        }
+    }
+}
+
+test "a failed pull skips the container" {
+    let w = world([("web", "web", "{}", "{}")], ["web"])
+    w.broken = ["pull web:latest"]
+    provide { SilentRegistry, FakeDocker(move w) } {
+        let r = go(Options {})?
+        assert r.count(.Skipped) == 1 && r.entries[0].error.contains("pull access denied") && summary() == ["web=old-web"]
+    }
+}
+
+test "a young image waits for the cooldown" {
+    let today = provide { std.sys.Clock.Fixed } { std.time.format_rfc3339(std.sys.Clock.wall()) }
+    let w = world([("web", "web", "{}", "{}")], ["web"])
+    w.remote = json.with(w.remote, "web:latest", json.with(json.child(w.remote, "web:latest"), "Created", json.str_value(today)))
+    provide { SilentRegistry, FakeDocker(move w) } {
+        assert go(Options { cooldown_ms: 86_400_000 })?.count(.Fresh) == 1 && summary() == ["web=old-web"]
+        assert go(Options {})?.count(.Updated) == 1
+    }
+}
+
+test "an update can wait even when the engine forgets unnamed images" {
+    let w = world([("web", "web", "{}", "{}")], ["web"])
+    w.forgets = true
+    provide { SilentRegistry, FakeDocker(move w) } {
+        for _ in 0..3 { assert go(Options { monitor_only: true })?.count(.Stale) == 1 }
+        assert go(Options {})?.count(.Updated) == 1 && summary() == ["web=new-web"]
+        assert go(Options {})?.count(.Fresh) == 1
+        assert json.keys(FakeCtrl.world().images) == ["web:latest"]
+    }
+}
+
+test "hooks run around an update and code 75 postpones it" {
+    let labels = r#"{"redwatch.lifecycle.pre-update":"before","redwatch.lifecycle.post-update":"after"}"#
+    provide { SilentRegistry, FakeDocker(world([("web", "web", labels.clone(), "{}")], ["web"])) } {
+        assert go(Options { hooks: true })?.count(.Updated) == 1
+        assert call_at("ran before") < call_at("stop web-redwatch-old-id-web") && call_at("start web") < call_at("ran after")
+    }
+    for (code, state) in [("75", State.Skipped), ("1", State.Failed)] {
+        let w = world([("web", "web", labels.clone(), "{}")], ["web"])
+        w.exit_codes = json.with(w.exit_codes, "before", std.json.Value.parse(code)?)
+        provide { SilentRegistry, FakeDocker(move w) } {
+            assert go(Options { hooks: true })?.count(state) == 1 && summary() == ["web=old-web"] && !ran("stop web")
+        }
+    }
+}
+
+test "a container that removes itself is still replaced" {
+    provide { SilentRegistry, FakeDocker(world([("web", "web", "{}", r#"{"AutoRemove":true}"#)], ["web"])) } {
+        assert go(Options {})?.count(.Updated) == 1 && summary() == ["web=new-web"]
+    }
+}
+
+test "no-restart removes the container for its supervisor to bring back" {
+    provide { SilentRegistry, FakeDocker(world([("web", "web", "{}", "{}")], ["web"])) } {
+        assert go(Options { no_restart: true })?.count(.Updated) == 1 && summary().is_empty()
+    }
+}
+
+test "redwatch starts its successor, which removes it" {
+    provide { SilentRegistry, FakeDocker(world([("redwatch", "rw", r#"{"redwatch.instance":"true"}"#, "{}")], ["rw"])) } {
+        assert go(Options {})?.count(.Updated) == 1
+        assert summary() == ["redwatch-redwatch-old-id-redwatch=old-rw", "redwatch=new-rw"]
+        tidy("")
+        assert summary() == ["redwatch=new-rw"]
+    }
+}
+
+test "redwatch does not replace itself when that cannot work" {
+    let ports = r#"{"PortBindings":{"8080/tcp":[{"HostPort":"8080"}]}}"#
+    for (o, host) in [(Options { run_once: true }, "{}"), (Options {}, ports)] {
+        provide { SilentRegistry, FakeDocker(world([("redwatch", "rw", r#"{"redwatch.instance":"true"}"#, host.clone())], ["rw"])) } {
+            assert go(o)?.count(.Skipped) == 1 && summary() == ["redwatch=old-rw"]
+        }
+    }
+}
+
+test "an interrupted update is undone, and a finished one is cleaned up" {
+    provide { SilentRegistry, FakeDocker(world([("web", "web", "{}", "{}")], [])) } {
+        Docker.rename("id-web", aside_name("web", "id-web"))?
+        Docker.stop("id-web", "", 1)?
+        tidy("")
+        assert summary() == ["web=old-web"]
+        Docker.rename("id-web", aside_name("web", "id-web"))?
+        let made = Docker.create("web", std.json.Value.parse(r#"{"Image":"web:latest"}"#)?)?
+        tidy("elsewhere")
+        assert summary().len() == 2
+        Docker.start(made)?
+        tidy("")
+        assert summary() == ["web=old-web"] && (try Docker.inspect("id-web")) is .Err(_)
+    }
+}
+
+test "a dependency loop changes nothing" {
+    let specs: Vec<(str, str, str, str)> = [("a", "a", r#"{"redwatch.depends-on":"b"}"#, "{}"), ("b", "b", r#"{"redwatch.depends-on":"a"}"#, "{}")]
+    provide { SilentRegistry, FakeDocker(world(specs, ["a"])) } {
+        assert go(Options {})?.count(.Failed) == 1 && summary() == ["a=old-a", "b=old-b"]
+    }
+}
+
+test "older engines join further networks one by one" {
+    let w = world([("web", "web", "{}", r#"{"NetworkMode":"front"}"#)], ["web"])
+    w.many_networks = false
+    w.containers[0] = json.with(w.containers[0], "NetworkSettings", std.json.Value.parse(r#"{"Networks":{"back":{},"front":{}}}"#)?)
+    provide { SilentRegistry, FakeDocker(move w) } {
+        assert go(Options {})?.count(.Updated) == 1 && ran("connect-back web") && !ran("connect-front web")
+    }
+}
+
+test "logins come from the option first and then docker's file" {
+    let config = std.json.Value.parse(r#"{"auths":{"https://index.docker.io/v1/":{"auth":"bWU6cDp3"},"ghcr.io":{"username":"g","password":"h"}}}"#)?
+    let l = Logins { config: config.clone() }
+    assert l.find(Reference.parse("nginx")?) == Login { user: "me", password: "p:w" }
+    assert l.find(Reference.parse("ghcr.io/a/b")?) == Login { user: "g", password: "h" }
+    assert l.find(Reference.parse("quay.io/a/b")?).is_empty()
+    let limited = Logins { config, global: Login { user: "x", password: "y" }, global_host: "quay.io" }
+    assert limited.find(Reference.parse("quay.io/a/b")?).user == "x" && limited.find(Reference.parse("nginx")?).user == "me"
+}
+
+test "credential helpers are found by host and their answers read" {
+    let l = Logins { config: std.json.Value.parse(r#"{"credHelpers":{"ghcr.io":"gh"},"credsStore":"desktop"}"#)? }
+    assert l.helper("ghcr.io") == "gh" && l.helper("quay.io") == "desktop"
+    assert login_from_helper(r#"{"ServerURL":"x","Username":"u","Secret":"p"}"#) == Login { user: "u", password: "p" }
+    assert login_from_helper(r#"{"Username":"<token>","Secret":"t"}"#) == Login { identity: "t" }
+    assert is_helper_name("ecr-login") && !is_helper_name("../x") && !is_helper_name("")
+}
+
+test "reports for people and for scripts" {
+    let r = Report { entries: [
+        Entry { id: "sha256:1", name: "web", image: "web:1", old_image: "sha256:aaaaaaaaaaaaaaaa", new_image: "sha256:bbbbbbbbbbbbbbbb", state: .Updated },
+        Entry { id: "2", name: "db", image: "db:1", old_image: "sha256:c", new_image: "sha256:c", state: .Skipped, error: "no" },
+    ] }
+    assert r.text() == "1 Scanned, 1 Updated, 0 Failed\n- web (web:1): aaaaaaaaaaaa updated to bbbbbbbbbbbb\n- db (db:1): Skipped: no"
+    assert r.porcelain() == "web (web:1): Updated\ndb (db:1): Skipped Error: no\n"
+    let j1 = json.child(r.json("t", "h"), "report")
+    assert json.child(j1, "scanned").len() == 1 && json.text(json.child(j1, "skipped").at(0)?, "error") == "no"
+}

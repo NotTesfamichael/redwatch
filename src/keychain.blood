@@ -1,0 +1,74 @@
+/// Finds the login for a registry: the options, Docker's credential helpers, then its config file.
+namespace redwatch
+
+pub service Keychain {
+    fn login(image: Reference) -> Login;
+}
+
+/// The program that holds the login for `host`, named in Docker's `config.json`.
+pub fn Logins.helper(l: Logins, host: str) -> str {
+    let helpers = json.child(l.config, "credHelpers")
+    for key in json.keys(helpers) {
+        if same_host(key, host) { return json.text(helpers, key) }
+    }
+    json.text(l.config, "credsStore")
+}
+
+/// The name becomes part of a program's name, so it may not lead anywhere else.
+pub fn is_helper_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !plain { return false }
+    }
+    true
+}
+
+/// What a helper prints. The user name `<token>` marks an identity token.
+pub fn login_from_helper(output: str) -> Login {
+    let v = std.json.Value.parse(output) ?? .Null
+    let user = json.text(v, "Username")
+    let secret_text = json.text(v, "Secret")
+    if user == "<token>" { Login { identity: secret_text } } else { Login { user, password: secret_text } }
+}
+
+priv struct HelperFailed { priv why: str }
+
+priv fn ask_helper(name: str, server: str) -> Login needs { std.sys.Process } fails { HelperFailed } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }
+    let cmd = std.sys.command("docker-credential-$name")
+    cmd.args.push("get")
+    cmd.timeout_ns = 30_000_000_000
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail HelperFailed { why: "${e.kind}" } }
+    let wrote: Result<(), std.sys.IoError> = try child.write_all(std.bytes.of_str("$server\n"))
+    child.close_stdin()
+    let done = child.close() catch { e => fail HelperFailed { why: "${e.kind}" } }
+    if wrote is .Err(e) { fail HelperFailed { why: "${e.kind}" } }
+    if done.status != (std.sys.Exit.Code { code: 0 }) { fail HelperFailed { why: done.stdout.trim() } }
+    login_from_helper(done.stdout)
+}
+
+pub layer Keychain.Live(l: Logins): Keychain needs { std.sys.Process, std.Log } {
+    fn login(image: Reference) -> Login {
+        if l.covers(image) { return l.global.clone() }
+        let name = l.helper(image.domain)
+        if !name.is_empty() {
+            if !is_helper_name(name) {
+                std.Log.warn("The credential helper name in Docker's config is not valid")
+            } else {
+                // Docker Hub's logins are filed under its old address.
+                let server = if image.domain == "docker.io" { "https://index.docker.io/v1/" } else { image.domain.clone() }
+                let got: Result<Login, HelperFailed> = try ask_helper(name, server)
+                match got {
+                    .Ok(found) => return found,
+                    .Err(e) => if e.why.contains("not found in native keychain") { std.Log.debug("docker-credential-$name has no login for ${image.domain}") }
+                        else { std.Log.warn("docker-credential-$name could not be asked about ${image.domain}: ${e.why}") },
+                }
+            }
+        }
+        l.find(image)
+    }
+}

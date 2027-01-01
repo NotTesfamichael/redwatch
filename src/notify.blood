@@ -1,0 +1,414 @@
+/// Notifications, addressed with URLs in shoutrrr's format.
+namespace redwatch
+
+@derive(Eq, Show, Copy)
+pub enum Format { Text, Porcelain, Json, Custom }
+
+@derive(Eq)
+pub enum Target {
+    Discord { url: str },
+    /// `look` holds the channel, name and icon, which only older webhooks follow.
+    Slack { url: str, look: Vec<(str, str)> },
+    Mattermost { url: str, user: str, channel: str },
+    Telegram { url: str, chats: Vec<str> },
+    Gotify { url: str, token: str, priority: i64 },
+    Ntfy { url: str, topic: str, auth: str, priority: i64 },
+    Pushover { user: str, token: str, devices: str },
+    /// Posts the text as it is, or `{"title", "message"}` when `wrap`.
+    Generic { url: str, wrap: bool, content_type: str },
+    /// A Teams webhook, from a connector or a workflow.
+    Teams { url: str },
+    Mail { to: Mailbox },
+    /// Redwatch's own log.
+    Logger,
+}
+
+pub struct BadTarget { pub why: str }
+
+priv struct Parts {
+    priv scheme: str
+    priv user: str
+    priv password: str
+    priv host: str
+    priv path: Vec<str>
+    priv query: Vec<(str, str)>
+}
+
+priv fn decoded(s: str) -> str {
+    let out: Vec<u8> = Vec.filled(s.len(), 0u8)
+    let n: Option<u64> = try std.enc.percent_decode_into(s, mut out)
+    if n is .Some(len) { std.text.from_utf8_lossy(out.slice(0, len)) } else { s.clone() }
+}
+
+priv fn cut(s: str, at: str) -> Option<(str, str)> {
+    let found: Option<u64> = try s.find(at)
+    if found is .Some(i) { .Some((s[0..i].clone(), s[i + at.len()..].clone())) } else { .None }
+}
+
+priv fn split_url(url: str) -> Option<Parts> {
+    let (scheme, rest) = cut(url, "://")?
+    let query: Vec<(str, str)> = []
+    if cut(rest, "?") is .Some((head, tail)) {
+        rest = head
+        for pair in tail.split("&") {
+            if cut(pair, "=") is .Some((k, v)) { query.push((std.text.ascii_lower_str(decoded(k)), decoded(v))) }
+        }
+    }
+    let path: Vec<str> = []
+    if cut(rest, "/") is .Some((head, tail)) {
+        rest = head
+        for p in tail.split("/") {
+            if !p.is_empty() { path.push(p.clone()) }
+        }
+    }
+    let user = ""
+    let password = ""
+    let host = rest.clone()
+    // A mail address as the user name has an @ of its own, so the last one counts.
+    let last: u64 = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == '@' { last = i }
+    }
+    if last < rest.len() {
+        let who = rest[0..last].clone()
+        host = rest[last + 1..].clone()
+        user = who.clone()
+        if cut(who, ":") is .Some((u, p)) {
+            user = u
+            password = p
+        }
+    }
+    .Some(Parts { scheme, user, password, host, path, query })
+}
+
+priv fn Parts.get(p: Parts, key: str) -> str {
+    for (k, v) in p.query {
+        if k == key { return v.clone() }
+    }
+    ""
+}
+
+priv fn Parts.yes(p: Parts, key: str) -> bool {
+    let v = std.text.ascii_lower_str(p.get(key))
+    v == "yes" || v == "true" || v == "1"
+}
+
+priv fn Parts.priority(p: Parts) -> i64 {
+    let n: Option<i64> = try std.num.parse_i64(p.get("priority"))
+    n ?? 0
+}
+
+/// `smtp://user:password@host:port/?from=a@b&to=c@d,e@f`
+priv fn Parts.mailbox(p: Parts) -> Mailbox fails { BadTarget } {
+    let (host, port_text) = cut(p.host, ":") ?? (p.host.clone(), "25")
+    let port: Option<u64> = try std.num.parse_u64(port_text)
+    let from = if p.get("from").is_empty() { p.get("fromaddress") } else { p.get("from") }
+    let to = words([if p.get("to").is_empty() { p.get("toaddresses") } else { p.get("to") }], true)
+    let number = port ?? 0
+    if host.is_empty() || number == 0 || number > 65535 { fail BadTarget { why: "the smtp notification address needs a server and port" } }
+    if !is_address(from) || to.is_empty() || to.any({ a => !is_address(a) }) { fail BadTarget { why: "email notifications need from and to addresses" } }
+    let starttls = std.text.ascii_lower_str(p.get("usestarttls"))
+    let security: MailSecurity = match std.text.ascii_lower_str(p.get("encryption")) {
+        "" | "auto" => if (starttls == "no" || starttls == "false") && number != 465 { .Off } else { .Auto },
+        "none" => .Off,
+        "explicittls" => .StartTls,
+        "implicittls" => .Implicit,
+        _ => fail BadTarget { why: "encryption must be Auto, None, ExplicitTLS or ImplicitTLS" },
+    }
+    let auth = std.text.ascii_lower_str(p.get("auth"))
+    if auth == "oauth2" || auth == "crammd5" { fail BadTarget { why: "email logins use a user name and password; $auth is not supported" } }
+    let known = auth != "none"
+    Mailbox {
+        host, port: number.to_u16(), user: if known { decoded(p.user) } else { "" }, password: if known { decoded(p.password) } else { "" },
+        from, to, security,
+    }
+}
+
+pub fn Target.parse(url: str) -> Target fails { BadTarget } {
+    // A workflow's address is signed, so it is kept exactly as it is.
+    if url.starts_with("teams+https://") { return .Teams { url: url[6..].clone() } }
+    let found = split_url(url)
+    if found is .Some(p) {
+        let web = if p.yes("disabletls") || p.get("scheme") == "http" { "http" } else { "https" }
+        let tail = if p.path.is_empty() { "" } else { "/${std.text.join(p.path, "/")}" }
+        match p.scheme {
+            "discord" => if !p.user.is_empty() && !p.host.is_empty() {
+                let thread = p.get("thread_id")
+                let query = if thread.is_empty() { "" } else { "?thread_id=$thread" }
+                return .Discord { url: "https://discord.com/api/webhooks/${p.host}/${p.user}$query" }
+            },
+            "slack" => {
+                // slack://hook:A-B-C@webhook, or the older slack://[name@]A/B/C.
+                if p.user == "hook" && p.password.split("-").len() == 3 {
+                    return .Slack { url: "https://hooks.slack.com/services/${p.password.replace("-", "/")}", look: [] }
+                }
+                if p.path.len() == 2 { return .Slack { url: "https://hooks.slack.com/services/${p.host}$tail", look: [] } }
+                fail BadTarget { why: "slack notifications need a webhook: slack://hook:A-B-C@webhook" }
+            },
+            "mattermost" => if !p.path.is_empty() {
+                let channel = if p.path.len() > 1 { p.path[1].clone() } else { "" }
+                return .Mattermost { url: "$web://${p.host}/hooks/${p.path[0]}", user: decoded(p.user), channel }
+            },
+            "telegram" => {
+                let chats = words([if p.get("chats").is_empty() { p.get("channels") } else { p.get("chats") }], true)
+                if !p.user.is_empty() && !chats.is_empty() {
+                    return .Telegram { url: "https://api.telegram.org/bot${p.user}:${p.password}/sendMessage", chats }
+                }
+            },
+            "gotify" => if !p.path.is_empty() {
+                let base = "$web://${p.host}"
+                for i in 0..p.path.len() - 1 { base.push("/${p.path[i]}") }
+                return .Gotify { url: "$base/message", token: p.path[p.path.len() - 1].clone(), priority: p.priority() }
+            },
+            "ntfy" => if p.path.len() == 1 {
+                let auth = if p.password.is_empty() { "" }
+                    else if p.user.is_empty() { "Bearer ${decoded(p.password)}" }
+                    else { "Basic ${Login { user: decoded(p.user), password: decoded(p.password) }.basic()}" }
+                let host = if p.host.is_empty() { "ntfy.sh" } else { p.host.clone() }
+                return .Ntfy { url: "$web://$host/", topic: p.path[0].clone(), auth, priority: p.priority() }
+            },
+            "pushover" => if !p.password.is_empty() && !p.host.is_empty() {
+                return .Pushover { user: p.host.clone(), token: p.password.clone(), devices: p.get("devices") }
+            },
+            "generic" | "generic+https" | "generic+http" => if !p.host.is_empty() {
+                let scheme = if p.scheme == "generic+http" { "http" } else { web }
+                let keep: Vec<str> = []
+                for (k, v) in p.query {
+                    if k != "template" && k != "disabletls" && k != "contenttype" { keep.push("$k=${std.enc.percent_encode(v, .Component)}") }
+                }
+                let query = if keep.is_empty() { "" } else { "?${std.text.join(keep, "&")}" }
+                return .Generic { url: "$scheme://${p.host}$tail$query", wrap: p.get("template") == "json", content_type: p.get("contenttype") }
+            },
+            "smtp" => return .Mail { to: p.mailbox()? },
+            "teams" => {
+                // teams://group@tenant/altId/groupOwner[/extra]?host=org.webhook.office.com
+                let host = p.get("host")
+                if !host.ends_with(".webhook.office.com") { fail BadTarget { why: "teams notifications need host=<organization>.webhook.office.com" } }
+                if !p.user.is_empty() && p.path.len() >= 2 {
+                    let extra = if p.path.len() > 2 { "/${p.path[2]}" } else { "" }
+                    return .Teams { url: "https://$host/webhookb2/${p.user}@${p.host}/IncomingWebhook/${p.path[0]}/${p.path[1]}$extra" }
+                }
+            },
+            "logger" => return .Logger,
+            _ => fail BadTarget { why: "${p.scheme} notifications are not supported; there is discord, slack, teams, smtp, mattermost, telegram, gotify, ntfy, pushover, generic and logger" },
+        }
+        // The address may hold a secret, so only its kind is repeated.
+        fail BadTarget { why: "the ${p.scheme} notification address is incomplete" }
+    }
+    fail BadTarget { why: "a notification address has to look like discord://token@id" }
+}
+
+pub fn Target.kind(t: Target) -> str {
+    match t {
+        .Discord { .. } => "discord", .Slack { .. } => "slack", .Mattermost { .. } => "mattermost",
+        .Telegram { .. } => "telegram", .Gotify { .. } => "gotify", .Ntfy { .. } => "ntfy",
+        .Pushover { .. } => "pushover", .Generic { .. } => "generic", .Teams { .. } => "teams",
+        .Mail { .. } => "email", .Logger => "logger",
+    }
+}
+
+/// One HTTP request to make.
+pub struct Post {
+    pub url: str
+    pub body: str
+    pub content_type: str = "application/json"
+    pub headers: Vec<(str, str)> = []
+}
+
+priv fn object(fields: Vec<(str, str)>) -> std.json.Value {
+    let o = json.empty_object()
+    for (k, v) in fields {
+        if !v.is_empty() { o = json.with(o, k, json.str_value(v)) }
+    }
+    o
+}
+
+priv fn number(n: i64) -> std.json.Value { std.json.Value.parse("$n") ?? .Null }
+
+/// Cuts at a character boundary, for services that refuse long messages.
+pub fn clip(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let end = limit
+    while end > 0 && text.byte(end) >= 128 && text.byte(end) < 192 { end -= 1 }
+    "${text[0..end]}..."
+}
+
+/// Teams joins single line breaks, so each line is a block of its own.
+priv fn teams_card(title: str, text: str) -> std.json.Value {
+    let blocks: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let yes_value = std.json.Value.Bool { value: true }
+    if !title.is_empty() {
+        let head = object([("type", "TextBlock"), ("text", title.clone()), ("weight", "Bolder"), ("size", "Medium")])
+        blocks.push(json.with(head, "wrap", yes_value))
+    }
+    for line in text.lines() {
+        if !line.trim().is_empty() { blocks.push(json.with(object([("type", "TextBlock"), ("text", line.clone()), ("spacing", "Small")]), "wrap", yes_value)) }
+    }
+    let card = object([("$$schema", "http://adaptivecards.io/schemas/adaptive-card.json"), ("type", "AdaptiveCard"), ("version", "1.4")])
+    let holder = object([("contentType", "application/vnd.microsoft.card.adaptive")])
+    holder = json.with(holder, "content", json.with(card, "body", .List { items: blocks }))
+    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    list.push(holder)
+    json.with(object([("type", "message")]), "attachments", .List { items: list })
+}
+
+pub fn Target.posts(t: Target, title: str, text: str, format: Format) -> Vec<Post> {
+    let both = if title.is_empty() { text.clone() } else { "$title\n$text" }
+    let out: Vec<Post> = []
+    match t {
+        .Discord { url } => out.push(Post { url: url.clone(), body: object([("content", clip(both, 1900))]).encode() }),
+        .Slack { url, look } => {
+            let fields: Vec<(str, str)> = [("text", both)]
+            for (k, v) in look { fields.push((k.clone(), v.clone())) }
+            out.push(Post { url: url.clone(), body: object(fields).encode() })
+        },
+        .Mattermost { url, user, channel } => out.push(Post { url: url.clone(), body: object([("text", both), ("username", user.clone()), ("channel", channel.clone())]).encode() }),
+        .Telegram { url, chats } => for chat in chats {
+            out.push(Post { url: url.clone(), body: object([("chat_id", chat.clone()), ("text", clip(both, 4000))]).encode() })
+        },
+        .Gotify { url, token, priority } => {
+            let body = json.with(object([("title", title.clone()), ("message", text.clone())]), "priority", number(priority))
+            out.push(Post { url: url.clone(), body: body.encode(), headers: [("X-Gotify-Key", token.clone())] })
+        },
+        .Ntfy { url, topic, auth, priority } => {
+            let body = object([("topic", topic.clone()), ("title", title.clone()), ("message", clip(text, 3900))])
+            if priority > 0 { body = json.with(body, "priority", number(priority)) }
+            let headers: Vec<(str, str)> = if auth.is_empty() { [] } else { [("Authorization", auth.clone())] }
+            out.push(Post { url: url.clone(), body: body.encode(), headers })
+        },
+        .Pushover { user, token, devices } => out.push(Post {
+            url: "https://api.pushover.net/1/messages.json",
+            body: object([("token", token.clone()), ("user", user.clone()), ("title", title.clone()), ("message", clip(text, 1000)), ("device", devices.clone())]).encode(),
+        }),
+        .Teams { url } => out.push(Post { url: url.clone(), body: teams_card(title, clip(text, 20_000)).encode() }),
+        .Generic { url, wrap, content_type } => if wrap {
+            out.push(Post { url: url.clone(), body: object([("title", title.clone()), ("message", text.clone())]).encode() })
+        } else {
+            out.push(Post { url: url.clone(), body: text.clone(), content_type: if !content_type.is_empty() { content_type.clone() } else if format == .Json { "application/json" } else { "text/plain; charset=utf-8" } })
+        },
+        .Mail { .. } | .Logger => (),
+    }
+    out
+}
+
+/// Where notifications go and how they look.
+pub struct Notifier {
+    pub targets: Vec<Target> = []
+    pub format: Format = .Text
+    pub tag: str = ""
+    pub host: str = ""
+    pub skip_title: bool = false
+    pub only_failures: bool = false
+    pub delay_s: u64 = 0
+    pub template: Option<Template> = .None
+    /// Gives the template the session report and not just the lines of news.
+    pub with_report: bool = false
+}
+
+pub fn Notifier.title(n: Notifier, what: str) -> str {
+    let out = if n.tag.is_empty() { "" } else { "[${n.tag}] " }
+    out.push(what)
+    if !n.host.is_empty() { out.push(" on ${n.host}") }
+    out
+}
+
+/// Webhook addresses hold their secret in the path, and an error may repeat the path alone.
+priv fn without_address(text: str, url: str) -> str {
+    let out = text.replace(url, "the service")
+    if cut(url, "://") is .Some((_, rest)) {
+        if cut(rest, "/") is .Some((_, path)) {
+            if !path.is_empty() { out = out.replace(path, "...") }
+        }
+    }
+    out
+}
+
+priv fn deliver(p: Post) needs { http.Client } fails { BadTarget } {
+    let req = http.ClientRequest.new(.Post, p.url).with_timeout(http.ClientTimeout { total_ms: 30_000 })
+    let headers: Vec<(str, str)> = p.headers.clone()
+    headers.push(("User-Agent", "redwatch"))
+    headers.push(("Content-Type", p.content_type.clone()))
+    for (name, value) in headers {
+        req = (move req).with_header(name, value) catch { _ => fail BadTarget { why: "its token is not valid header text" } }
+    }
+    let r = http.Client.execute((move req).with_bytes_body(std.bytes.of_str(p.body))) catch {
+        e => fail BadTarget { why: without_address(e.describe(), p.url) },
+    }
+    if !r.is_ok() { fail BadTarget { why: "it answered ${r.status}" } }
+}
+
+/// A notification that fails is logged and never stops an update.
+pub fn Notifier.send(n: Notifier, title: str, text: str) needs { http.Client, Mailer, std.Log, std.sys.Clock } {
+    if n.targets.is_empty() || text.trim().is_empty() { return }
+    if n.delay_s > 0 { std.sys.Clock.sleep(std.time.Duration { ns: n.delay_s.to_i64() * 1_000_000_000 }) }
+    for t in n.targets {
+        if t is .Logger { std.Log.info(text) }
+        if t is .Mail { to } {
+            // A message without a subject looks like spam, so the title stays even when others skip it.
+            let sent: Result<(), MailError> = try Mailer.send(to, title, text)
+            if sent is .Err(e) { std.Log.error("Could not send the email notification: ${e.why}") }
+        }
+        for p in t.posts(if n.skip_title { "" } else { title }, text, n.format) {
+            let sent: Result<(), BadTarget> = try deliver(p)
+            if sent is .Err(e) { std.Log.error("Could not send the ${t.kind()} notification: ${e.why}") }
+        }
+    }
+}
+
+priv fn time_text() -> str needs { std.sys.Clock } {
+    std.time.format_civil(std.time.at_offset(std.sys.Clock.wall(), 0), "%Y-%m-%dT%H:%M:%SZ")
+}
+
+/// Says that Redwatch has started. The machine formats only carry sessions.
+pub fn Notifier.hello(n: Notifier, text: str) needs { http.Client, Mailer, std.Log, std.sys.Clock } {
+    if n.only_failures || n.format == .Porcelain || n.format == .Json { return }
+    let title = n.title("Redwatch started")
+    if n.template is .Some(t) {
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        items.push(news_line(text, "info", time_text()))
+        let news: std.json.Value = .List { items }
+        let data = if n.with_report { template_root(title, n.host, news, .Null, news) } else { news }
+        // A template that only knows sessions has nothing to say yet.
+        let shown_text: Result<str, TemplateError> = try t.render(data)
+        if shown_text is .Ok(out) { n.send(title, out) }
+        return
+    }
+    n.send(title, text)
+}
+
+/// Runs a template once on made-up sessions, so that mistakes show when Redwatch starts.
+pub fn Notifier.try_template(n: Notifier) fails { TemplateError } {
+    if n.template is .Some(t) {
+        let entry = Entry { id: "sha256:1", name: "web", image: "web:1", old_image: "sha256:2", new_image: "sha256:3", state: .Updated }
+        let r = Report { entries: [
+            entry.clone(), Entry { state: .Failed, error: "an example", ..entry.clone() }, Entry { state: .Skipped, ..entry.clone() },
+            Entry { state: .Stale, ..entry.clone() }, Entry { state: .Fresh, ..entry.clone() },
+        ] }
+        let _ = t.render(if n.with_report { r.data("title", "host", "2000-01-01T00:00:00Z") } else { r.news("2000-01-01T00:00:00Z") })?
+    }
+}
+
+pub fn Notifier.custom(n: Notifier, title: str, r: Report) -> str needs { std.Log, std.sys.Clock } {
+    if n.template is .Some(t) {
+        let made: Result<str, TemplateError> = try t.render(if n.with_report { r.data(title, n.host, time_text()) } else { r.news(time_text()) })
+        match made {
+            .Ok(out) => return out,
+            .Err(e) => std.Log.error("The notification template failed, so the usual text is sent: ${e.message}"),
+        }
+    }
+    r.text()
+}
+
+pub fn Notifier.report(n: Notifier, r: Report) needs { http.Client, Mailer, std.Log, std.sys.Clock } {
+    // A template that gets the whole report decides for itself whether there is news.
+    let decides = n.template.is_some() && n.with_report
+    if (!r.is_news() && !decides) || (n.only_failures && r.count(.Failed) == 0) { return }
+    let title = n.title("Redwatch updates")
+    let text = match n.format {
+        .Text => r.text(),
+        .Porcelain => r.porcelain(),
+        .Json => r.json(title, n.host).encode(),
+        .Custom => n.custom(title, r),
+    }
+    n.send(title, text)
+}

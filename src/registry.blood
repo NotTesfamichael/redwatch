@@ -1,0 +1,165 @@
+/// Asks a registry which digest a tag points to, without downloading anything.
+namespace redwatch
+
+@derive(Eq)
+pub struct Login {
+    pub user: str = ""
+    pub password: str = ""
+    /// A long-lived token that stands in for a name and password, as Azure's registry uses.
+    pub identity: str = ""
+}
+
+pub fn Login.is_empty(l: Login) -> bool { l.identity.is_empty() && (l.user.is_empty() || l.password.is_empty()) }
+
+pub fn Login.basic(l: Login) -> str { std.enc.base64_str("${l.user}:${l.password}", .Standard) }
+
+/// The `X-Registry-Auth` header Docker expects with a pull.
+pub fn Login.docker_header(l: Login, server: str) -> str {
+    if l.is_empty() { return "" }
+    let o = json.empty_object()
+    if l.identity.is_empty() {
+        o = json.with(o, "username", json.str_value(l.user))
+        o = json.with(o, "password", json.str_value(l.password))
+    } else {
+        o = json.with(o, "identitytoken", json.str_value(l.identity))
+    }
+    std.enc.base64_str(json.with(o, "serveraddress", json.str_value(server)).encode(), .Url)
+}
+
+pub struct RegistryError { pub message: str }
+
+pub service Registry {
+    fn digest(image: Reference, login: Login) -> str fails { RegistryError };
+}
+
+/// A `WWW-Authenticate` header.
+pub struct Challenge { pub scheme: str, pub realm: str = "", pub service_name: str = "" }
+
+pub fn Challenge.parse(header: str) -> Challenge {
+    let h = header.trim()
+    let cut = h.find(" ") ?? h.len()
+    let scheme: str = h[0..cut].clone()
+    let out = Challenge { scheme: std.text.ascii_lower_str(scheme) }
+    let rest: str = h[cut..].clone()
+    let i: u64 = 0
+    while i < rest.len() {
+        while i < rest.len() && (rest.byte(i) == ' ' || rest.byte(i) == ',') { i += 1 }
+        let start = i
+        while i < rest.len() && rest.byte(i) != '=' { i += 1 }
+        if i >= rest.len() { break }
+        let key = std.text.ascii_lower_str(rest[start..i].trim())
+        i += 1
+        let value = ""
+        if i < rest.len() && rest.byte(i) == '"' {
+            let from = i + 1
+            i = from
+            while i < rest.len() && rest.byte(i) != '"' { i += 1 }
+            value = rest[from..i].clone()
+            i += 1
+        } else {
+            let from = i
+            while i < rest.len() && rest.byte(i) != ',' { i += 1 }
+            value = rest[from..i].trim()
+        }
+        if key == "realm" { out.realm = value } else if key == "service" { out.service_name = value }
+    }
+    out
+}
+
+const ACCEPT: str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+
+priv fn ask(method: http.Method, url: str, auth: str) -> http.ClientResponse needs { http.Client } fails { RegistryError } {
+    let req = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout { total_ms: 30_000 })
+    let headers: Vec<(str, str)> = [("User-Agent", "redwatch"), ("Accept", ACCEPT)]
+    if !auth.is_empty() { headers.push(("Authorization", auth.clone())) }
+    for (name, value) in headers {
+        req = (move req).with_header(name, value) catch { _ => fail RegistryError { message: "the credentials are not valid header text" } }
+    }
+    http.Client.execute(req) catch { e => fail RegistryError { message: e.describe() } }
+}
+
+priv fn host_of(url: str) -> str {
+    let parts = url.split("/")
+    if parts.len() > 2 { parts[2].clone() } else { "" }
+}
+
+/// Follows a few HTTPS redirects, as registry.k8s.io needs. `auth` goes to the first host only.
+/// Answers the address that replied, with its reply.
+priv fn head(url: str, auth: str) -> (str, http.ClientResponse) needs { http.Client } fails { RegistryError } {
+    let at = url.clone()
+    for _ in 0..5 {
+        let r = ask(.Head, at, if host_of(at) == host_of(url) { auth } else { "" })?
+        if r.status < 300 || r.status >= 400 { return (at, r) }
+        let next = r.headers.get("location") ?? ""
+        if next.starts_with("/") { next = "https://${host_of(at)}$next" }
+        if !next.starts_with("https://") { fail RegistryError { message: "${host_of(at)} redirects to an address without HTTPS" } }
+        at = next
+    }
+    fail RegistryError { message: "${host_of(url)} redirects too often" }
+}
+
+/// Credentials only reach the registry itself and the token server it names over HTTPS.
+pub layer Registry.Live: Registry needs { http.Client } {
+    fn digest(image: Reference, login: Login) -> str fails { RegistryError } {
+        let (url, first) = head("https://${image.host()}/v2/${image.path}/manifests/${image.tag}", "")?
+        let reply = if first.status == 401 {
+            let known = if host_of(url) == image.host() { login.clone() } else { Login {} }
+            let c = Challenge.parse(first.headers.get("www-authenticate") ?? "")
+            let auth = if c.scheme == "basic" {
+                if known.user.is_empty() { fail RegistryError { message: "the registry needs a login" } }
+                "Basic ${known.basic()}"
+            } else if c.scheme == "bearer" {
+                "Bearer ${token(c, repository_in(url), known)?}"
+            } else {
+                fail RegistryError { message: "the registry asks for an unknown kind of login" }
+            }
+            let (_, second) = head(url, auth)?
+            second
+        } else { first }
+        if reply.status != 200 { fail RegistryError { message: "${host_of(url)} answered ${reply.status}" } }
+        let digest = reply.headers.get("docker-content-digest") ?? ""
+        if digest.is_empty() { fail RegistryError { message: "${host_of(url)} did not send a digest" } }
+        digest
+    }
+}
+
+/// `me/app` in `https://host/v2/me/app/manifests/1`.
+priv fn repository_in(url: str) -> str {
+    let parts = url.split("/")
+    let out: Vec<str> = []
+    if parts.len() > 6 {
+        for i in 4..parts.len() - 2 { out.push(parts[i].clone()) }
+    }
+    std.text.join(out, "/")
+}
+
+priv fn token(c: Challenge, repository: str, login: Login) -> str needs { http.Client } fails { RegistryError } {
+    if !c.realm.starts_with("https://") { fail RegistryError { message: "the registry's token server does not use HTTPS" } }
+    let join = if c.realm.contains("?") { "&" } else { "?" }
+    let url = "${c.realm}${join}scope=${std.enc.percent_encode("repository:$repository:pull", .Component)}"
+    if !login.identity.is_empty() { return exchange_identity(c, repository, login)? }
+    if !c.service_name.is_empty() { url.push("&service=${std.enc.percent_encode(c.service_name, .Component)}") }
+    let got = ask(.Get, url, if login.is_empty() { "" } else { "Basic ${login.basic()}" })?
+    token_in(got)?
+}
+
+/// Trades an identity token for an access token (OAuth 2 refresh).
+priv fn exchange_identity(c: Challenge, repository: str, login: Login) -> str needs { http.Client } fails { RegistryError } {
+    let form = "grant_type=refresh_token&client_id=redwatch"
+    for (k, v) in [("service", c.service_name.clone()), ("scope", "repository:$repository:pull"), ("refresh_token", login.identity.clone())] {
+        form.push("&$k=${std.enc.percent_encode(v, .Component)}")
+    }
+    let req = http.ClientRequest.new(.Post, c.realm).with_timeout(http.ClientTimeout { total_ms: 30_000 }).with_bytes_body(std.bytes.of_str(form))
+    req = (move req).with_header("Content-Type", "application/x-www-form-urlencoded") catch { _ => fail RegistryError { message: "could not build the token request" } }
+    let got = http.Client.execute(req) catch { e => fail RegistryError { message: e.describe() } }
+    token_in(got)?
+}
+
+priv fn token_in(got: http.ClientResponse) -> str fails { RegistryError } {
+    if got.status != 200 { fail RegistryError { message: "the token server answered ${got.status}" } }
+    let body: std.json.Value = std.json.Value.parse_bytes(got.body) ?? .Null
+    let t = json.text(body, "token")
+    let found = if t.is_empty() { json.text(body, "access_token") } else { t }
+    if found.is_empty() { fail RegistryError { message: "the token server did not send a token" } }
+    found
+}

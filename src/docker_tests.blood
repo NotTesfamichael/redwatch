@@ -1,0 +1,35 @@
+namespace redwatch
+
+test "a failed pull is found inside a successful answer" {
+    assert pull_failure("{\"status\":\"Pulling\"}\n{\"status\":\"Done\"}\n") is .None
+    assert pull_failure("{\"status\":\"Pulling\"}\n{\"errorDetail\":{\"message\":\"no\"},\"error\":\"toomanyrequests\"}\n") == Option.Some("toomanyrequests")
+}
+
+test "api versions compare as numbers" {
+    assert api_number("1.9") < api_number("1.44") && api_number("2.0") > api_number("1.51")
+}
+
+test "docker hosts" {
+    assert Endpoint.parse("unix:///var/run/docker.sock", .None)? is .Unix(_)
+    assert Endpoint.parse("tcp://proxy", .None)? is .Tcp(h) && h == "proxy:2375"
+    assert Endpoint.parse("tcp://far", .Some(TlsFiles { ca: "c" }))? is .Tls { host, port, files } && host == "far" && port == 2376 && files.ca == "c"
+    for bad in ["ssh://me@host", "https://x", "unix://", "tcp://", "x"] { assert (try Endpoint.parse(bad, .None)) is .Err(_) }
+    assert (try Endpoint.parse("tcp://far:99999", .Some(TlsFiles {}))) is .Err(_)
+}
+
+test "openssl always checks the certificate and the name" {
+    let named = openssl_args("far", 2376, TlsFiles { ca: "ca", cert: "c", key: "k" }, false)
+    for a in ["-verify_return_error", "-verify_hostname", "-no-CApath", "-cert"] { assert named.contains(a) }
+    assert openssl_args("10.0.0.1", 2376, TlsFiles {}, false).contains("-verify_ip")
+    assert openssl_args("mail", 587, TlsFiles {}, true).contains("-starttls")
+}
+
+test "a raw request frames its body" {
+    assert raw_request(.Post, "/x", .Some("{}"), "A").ends_with("X-Registry-Auth: A\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+}
+
+test "openssl's errors become readable" {
+    assert pipe_problem("depth=0\nC0:error:0A00045C:SSL routines:f:alert certificate required:a.c:921:\n") == "alert certificate required"
+    assert pipe_problem("verify error:num=62:hostname mismatch\n") == "the certificate was refused (num=62:hostname mismatch)"
+    assert pipe_problem("") == "the connection was closed"
+}

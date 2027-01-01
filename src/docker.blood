@@ -1,0 +1,230 @@
+/// The Docker Engine API, as a service so that tests can run a session without an engine.
+namespace redwatch
+
+/// `status` is 0 when the engine could not be reached at all.
+/// `broken_image` means the new container itself could not run.
+pub struct DockerError { pub status: u16, pub message: str, pub broken_image: bool = false }
+
+pub struct ExecResult { pub exit_code: i64, pub output: str }
+
+pub service Docker {
+    /// IDs of the containers in any of these states; no states lists every container.
+    fn list(statuses: Vec<str>) -> Vec<str> fails { DockerError };
+    fn inspect(id: str) -> std.json.Value fails { DockerError };
+    fn inspect_image(name: str) -> std.json.Value fails { DockerError };
+    /// `auth` is a ready `X-Registry-Auth` value, or empty.
+    fn pull(image: str, auth: str) fails { DockerError };
+    /// Creates a container and answers its ID.
+    fn create(name: str, body: std.json.Value) -> str fails { DockerError };
+    fn connect(network: str, id: str, endpoint: std.json.Value) fails { DockerError };
+    fn start(id: str) fails { DockerError };
+    fn stop(id: str, signal: str, timeout_s: u64) fails { DockerError };
+    fn rename(id: str, name: str) fails { DockerError };
+    fn remove(id: str, volumes: bool) fails { DockerError };
+    fn remove_image(id: str) fails { DockerError };
+    fn exec(id: str, command: str, timeout_min: u64) -> ExecResult fails { DockerError };
+    /// Gives an image another name, such as `repo:tag`.
+    fn tag(id: str, repo: str, tag: str) fails { DockerError };
+    /// Whether an image outlives its last name. The containerd image store drops it at once.
+    fn keeps_unnamed() -> bool;
+    /// Whether one create request can join several networks (API 1.44).
+    fn joins_many() -> bool;
+}
+
+pub enum Endpoint {
+    Unix(str),
+    /// `host:port` without TLS, such as a socket proxy.
+    Tcp(str),
+    /// A name and port that speak TLS and may want a client certificate.
+    Tls { host: str, port: u16, files: TlsFiles },
+}
+
+pub fn Endpoint.parse(text: str, tls: Option<TlsFiles>) -> Endpoint fails { DockerError } {
+    let (scheme, rest) = cut(text, "://") ?? ("", "")
+    let parts = rest.split("/")
+    let host = parts[0].clone()
+    let (name, port) = if host.ends_with("]") { (host.clone(), "") } else { cut(host, ":") ?? (host.clone(), "") }
+    match scheme {
+        "unix" => if !rest.is_empty() { return .Unix(rest) },
+        "tcp" | "http" | "https" => if !name.is_empty() && !name.starts_with("[") {
+            if tls is .Some(files) && scheme != "http" {
+                let n: Option<u64> = try std.num.parse_u64(if port.is_empty() { "2376" } else { port })
+                if n is .Some(v) && v > 0 && v < 65536 { return .Tls { host: name, port: v.to_u16(), files: files.clone() } }
+            } else if scheme != "https" {
+                return .Tcp(if port.is_empty() { "$name:2375" } else { host })
+            }
+        },
+        _ => (),
+    }
+    fail DockerError { status: 0, message: "DOCKER_HOST must be unix:///path or tcp://host:port, not $text${if scheme == "https" { "; https:// needs --tlsverify" } else { "" }}" }
+}
+
+/// The request as it goes over the wire, for the connection that `openssl` carries.
+pub fn raw_request(method: http.Method, path: str, body: Option<str>, auth: str) -> str {
+    let out = "${http.method_name(method)} $path HTTP/1.1\r\nHost: docker\r\nUser-Agent: redwatch\r\nConnection: close\r\n"
+    if !auth.is_empty() { out.push("X-Registry-Auth: $auth\r\n") }
+    if body is .Some(text) { out.push("Content-Type: application/json\r\nContent-Length: ${text.len()}\r\n\r\n$text") }
+    else { out.push("Content-Length: 0\r\n\r\n") }
+    out
+}
+
+priv struct Answer { priv status: u16, priv body: str }
+
+priv fn unreachable(why: str) -> DockerError { DockerError { status: 0, message: "could not reach Docker: $why" } }
+
+priv fn call(at: Endpoint, method: http.Method, path: str, body: Option<str>, auth: str, limit_ms: u64) -> Answer
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix, std.sys.Process, std.sys.Fs }
+    fails { DockerError } {
+    if at is .Tls { host, port, files } {
+        let raw = pipe_exchange(host, port, files, raw_request(method, path, body, auth), limit_ms) catch { e => fail unreachable(e.message) }
+        let reply = http.parse_reply_bounded(raw, false, 64 * 1024 * 1024) catch { _ => fail unreachable("its answer is not HTTP") }
+        return Answer { status: reply.status, body: std.text.from_utf8_lossy(reply.body) }
+    }
+    let host = match at { .Tcp(h) => h.clone(), _ => "docker" }
+    let req = http.ClientRequest.new(method, "http://$host$path").with_timeout(http.ClientTimeout {
+        headers_ms: limit_ms,
+        total_ms: limit_ms,
+        idle_ms: limit_ms,
+    })
+    if body is .Some(text) { req = (move req).with_json_body(text) }
+    if !auth.is_empty() {
+        req = (move req).with_header("X-Registry-Auth", auth) catch { _ => fail unreachable("the registry credentials are not valid header text") }
+    }
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(64 * 1024 * 1024) }
+    let s = match at {
+        .Unix(sock) => {
+            let fd = std.sys.Unix.connect(sock) catch { e => fail unreachable("$sock: ${e.kind}") }
+            http.HttpStream.open_fd(move fd, req, config) catch { e => fail unreachable(e.describe()) }
+        },
+        _ => http.HttpStream.open(req, config) catch { e => fail unreachable(e.describe()) },
+    }
+    defer http.HttpStream.close(move s)
+    let status = s.status()
+    let raw = s.read_all_bytes() catch { e => fail unreachable(e.describe()) }
+    Answer { status, body: std.text.from_utf8_lossy(raw) }
+}
+
+/// Docker explains a refusal in `{"message": "..."}`.
+priv fn expect_ok(a: Answer) fails { DockerError } {
+    if a.status < 400 { return }
+    let said = json.text(std.json.Value.parse(a.body) ?? .Null, "message")
+    fail DockerError { status: a.status, message: if said.is_empty() { "Docker answered ${a.status}" } else { said } }
+}
+
+priv fn parsed_body(a: Answer) -> std.json.Value fails { DockerError } {
+    expect_ok(a)?
+    std.json.Value.parse(a.body) catch { _ => fail DockerError { status: a.status, message: "Docker sent an answer that is not JSON" } }
+}
+
+priv fn escaped(s: str) -> str { std.enc.percent_encode(s, .Component) }
+
+/// A pull reports its failure inside the progress stream, after a 200 status.
+pub fn pull_failure(stream: str) -> Option<str> {
+    for line in stream.lines() {
+        if !line.contains("\"error") { continue }
+        let said = json.text(std.json.Value.parse(line) ?? .Null, "error")
+        if !said.is_empty() { return .Some(said) }
+    }
+    .None
+}
+
+/// `1.44` as a number that compares correctly.
+pub fn api_number(v: str) -> u64 {
+    let parts = v.split(".")
+    let major = std.num.parse_u64(parts[0]) ?? 0
+    let minor = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+    major * 1000 + minor
+}
+
+const NEWEST_KNOWN: str = "1.51"
+const QUICK_MS: u64 = 60_000
+const PULL_MS: u64 = 3_600_000
+
+/// What `Docker.Live` has to know about the engine it talks to.
+pub struct Engine { pub version: str, pub keeps_unnamed: bool }
+
+/// Connects and agrees on an API version, unless `wanted` already names one.
+pub fn Engine.connect(at: Endpoint, wanted: str) -> Engine
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix, std.sys.Process, std.sys.Fs }
+    fails { DockerError } {
+    let theirs = json.text(parsed_body(call(at, .Get, "/version", .None, "", 10_000)?)?, "ApiVersion")
+    if theirs.is_empty() { fail unreachable("the server did not name its API version") }
+    let version = if !wanted.is_empty() { wanted.clone() }
+        else if api_number(theirs) < api_number(NEWEST_KNOWN) { theirs }
+        else { NEWEST_KNOWN.clone() }
+    // A socket proxy may refuse this question; the older store is then the safer guess.
+    let info: str = { let a = call(at, .Get, "/v$version/info", .None, "", 10_000)?; if a.status == 200 { a.body } else { "" } }
+    let status = json.child(std.json.Value.parse(info) ?? .Null, "DriverStatus")
+    Engine { version, keeps_unnamed: !status.encode().contains("io.containerd.snapshotter") }
+}
+
+pub layer Docker.Live(at: Endpoint, engine: Engine): Docker
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix, std.sys.Process, std.sys.Fs } {
+    fn list(statuses: Vec<str>) -> Vec<str> fails { DockerError } {
+        let path = "/v${engine.version}/containers/json?all=true"
+        if !statuses.is_empty() {
+            let filters = json.with(json.empty_object(), "status", json.list_of(statuses))
+            path.push("&filters=${escaped(filters.encode())}")
+        }
+        let found = parsed_body(call(at, .Get, path, .None, "", QUICK_MS)?)?
+        let ids: Vec<str> = []
+        for i in 0..found.len() {
+            if found.at_view(i) is .Some(c) { ids.push(json.text(c, "Id")) }
+        }
+        ids
+    }
+    fn inspect(id: str) -> std.json.Value fails { DockerError } {
+        parsed_body(call(at, .Get, "/v${engine.version}/containers/${escaped(id)}/json", .None, "", QUICK_MS)?)?
+    }
+    fn inspect_image(name: str) -> std.json.Value fails { DockerError } {
+        parsed_body(call(at, .Get, "/v${engine.version}/images/$name/json", .None, "", QUICK_MS)?)?
+    }
+    fn pull(image: str, auth: str) fails { DockerError } {
+        let done = call(at, .Post, "/v${engine.version}/images/create?fromImage=${escaped(image)}", .None, auth, PULL_MS)?
+        expect_ok(done)?
+        if pull_failure(done.body) is .Some(why) { fail DockerError { status: done.status, message: why } }
+    }
+    fn create(name: str, body: std.json.Value) -> str fails { DockerError } {
+        let made = parsed_body(call(at, .Post, "/v${engine.version}/containers/create?name=${escaped(name)}", .Some(body.encode()), "", QUICK_MS)?)?
+        json.text(made, "Id")
+    }
+    fn connect(network: str, id: str, endpoint: std.json.Value) fails { DockerError } {
+        let body = json.with(json.with(json.empty_object(), "Container", json.str_value(id)), "EndpointConfig", endpoint)
+        expect_ok(call(at, .Post, "/v${engine.version}/networks/${escaped(network)}/connect", .Some(body.encode()), "", QUICK_MS)?)?
+    }
+    fn start(id: str) fails { DockerError } {
+        expect_ok(call(at, .Post, "/v${engine.version}/containers/${escaped(id)}/start", .None, "", QUICK_MS)?)?
+    }
+    fn stop(id: str, signal: str, timeout_s: u64) fails { DockerError } {
+        let path = "/v${engine.version}/containers/${escaped(id)}/stop?t=$timeout_s"
+        if !signal.is_empty() && api_number(engine.version) >= 1042 { path.push("&signal=${escaped(signal)}") }
+        expect_ok(call(at, .Post, path, .None, "", timeout_s * 1000 + QUICK_MS)?)?
+    }
+    fn rename(id: str, name: str) fails { DockerError } {
+        expect_ok(call(at, .Post, "/v${engine.version}/containers/${escaped(id)}/rename?name=${escaped(name)}", .None, "", QUICK_MS)?)?
+    }
+    fn remove(id: str, volumes: bool) fails { DockerError } {
+        expect_ok(call(at, .Delete, "/v${engine.version}/containers/${escaped(id)}?force=true&v=$volumes", .None, "", QUICK_MS)?)?
+    }
+    fn remove_image(id: str) fails { DockerError } {
+        expect_ok(call(at, .Delete, "/v${engine.version}/images/${escaped(id)}", .None, "", QUICK_MS)?)?
+    }
+    fn tag(id: str, repo: str, tag: str) fails { DockerError } {
+        expect_ok(call(at, .Post, "/v${engine.version}/images/${escaped(id)}/tag?repo=${escaped(repo)}&tag=${escaped(tag)}", .None, "", QUICK_MS)?)?
+    }
+    fn keeps_unnamed() -> bool { engine.keeps_unnamed }
+    fn exec(id: str, command: str, timeout_min: u64) -> ExecResult fails { DockerError } {
+        let ask = std.json.Value.parse(r#"{"AttachStdout":true,"AttachStderr":true,"Tty":true}"#) ?? .Null
+        let body = json.with(ask, "Cmd", json.list_of(["sh", "-c", command.clone()]))
+        let made = parsed_body(call(at, .Post, "/v${engine.version}/containers/${escaped(id)}/exec", .Some(body.encode()), "", QUICK_MS)?)?
+        let run = json.text(made, "Id")
+        // No limit still ends after a day, so a stuck hook cannot stop updates for good.
+        let limit = if timeout_min == 0 { 86_400_000 } else { timeout_min * 60_000 }
+        let out = call(at, .Post, "/v${engine.version}/exec/$run/start", .Some(r#"{"Detach":false,"Tty":true}"#), "", limit)?
+        expect_ok(out)?
+        let after = parsed_body(call(at, .Get, "/v${engine.version}/exec/$run/json", .None, "", QUICK_MS)?)?
+        let code: i64 = if after.get_view("ExitCode") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        ExecResult { exit_code: code, output: out.body.trim() }
+    }
+    fn joins_many() -> bool { api_number(engine.version) >= 1044 }
+}

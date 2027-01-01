@@ -1,0 +1,42 @@
+namespace redwatch
+
+test "a challenge keeps the case of its address" {
+    let c = Challenge.parse(r#"Bearer realm="https://Auth.example/Token?a=1,2",service="reg.io",scope="x""#)
+    assert c.scheme == "bearer" && c.realm == "https://Auth.example/Token?a=1,2" && c.service_name == "reg.io"
+    assert Challenge.parse(r#"Bearer realm="https://gcr.io/v2/token",service=gcr.io"#).service_name == "gcr.io"
+    assert Challenge.parse("Basic").scheme == "basic" && Challenge.parse("").scheme == ""
+}
+
+/// Answers `status` and headers for one address, whatever the method.
+priv fn reply(url: str, status: u16, headers: Vec<(str, str)>) -> http.StubRoute fails { http.InvalidHeader } {
+    let h = http.ClientHeaders.new()
+    for (k, v) in headers { h.append(k, v)? }
+    http.StubRoute.any(.Url { url: url.clone() }, .Ok { status, headers: h, body: [] })
+}
+
+test "a digest is read, also behind a redirect" {
+    let config = http.ClientStubConfig.empty()
+        .with_route(reply("https://index.docker.io/v2/library/nginx/manifests/latest", 200, [("docker-content-digest", "sha256:n")])?)
+        .with_route(reply("https://registry.k8s.io/v2/pause/manifests/3", 307, [("location", "https://eu.pkg.dev/v2/k/images/pause/manifests/3")])?)
+        .with_route(reply("https://eu.pkg.dev/v2/k/images/pause/manifests/3", 200, [("docker-content-digest", "sha256:p")])?)
+        .with_route(reply("https://plain.example/v2/a/b/manifests/1", 302, [("location", "http://plain.example/x")])?)
+        .with_route(reply("https://odd.example/v2/a/b/manifests/1", 401, [("www-authenticate", "Bearer realm=\"http://odd.example/token\"")])?)
+    provide { http.Client.Stub(move config), Registry.Live } {
+        assert Registry.digest(Reference.parse("nginx")?, Login {})? == "sha256:n"
+        assert Registry.digest(Reference.parse("registry.k8s.io/pause:3")?, Login {})? == "sha256:p"
+        // A login must never travel without encryption.
+        let login = Login { user: "u", password: "p" }
+        assert (try Registry.digest(Reference.parse("plain.example/a/b:1")?, login)) is .Err(e) && e.message.contains("without HTTPS")
+        assert (try Registry.digest(Reference.parse("odd.example/a/b:1")?, login)) is .Err(e) && e.message.contains("HTTPS")
+    }
+}
+
+test "the repository is read from the address that answered" {
+    assert repository_in("https://eu.pkg.dev/v2/k/images/pause/manifests/3") == "k/images/pause"
+}
+
+test "docker's pull header is url-safe base64 of the login" {
+    let h = Login { user: "u", password: "p?>" }.docker_header("ghcr.io")
+    assert std.text.from_utf8(std.enc.base64_decode_vec(h, .Url)?)? == r#"{"username":"u","password":"p?>","serveraddress":"ghcr.io"}"#
+    assert Login {}.docker_header("ghcr.io") == ""
+}

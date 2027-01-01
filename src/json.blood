@@ -1,0 +1,91 @@
+/// Small edits over `std.json.Value`, so a container's settings travel from the old container to
+/// the new one untouched, including fields this program has never heard of.
+namespace redwatch.json
+
+pub fn text(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(found) { found.as_str() ?? "" } else { "" }
+}
+
+pub fn flag(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(found) { found.as_bool() ?? false } else { false }
+}
+
+/// The value at `key`, or `.Null` when it is missing.
+pub fn child(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+/// The strings of the list at `key`; anything else counts as an empty list.
+pub fn texts(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let list = child(v, key)
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(s) { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+/// The keys of an object, in order; empty for any other kind.
+pub fn keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Object { keys, .. } => for i in 0..keys.len() { out.push(keys.get(i).clone()) },
+        _ => (),
+    }
+    out
+}
+
+pub fn str_value(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+pub fn list_of(items: Vec<str>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for s in items { out.push(str_value(s)) }
+    .List { items: out }
+}
+
+priv fn new_object() -> std.json.ObjectBuilder {
+    std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+pub fn empty_object() -> std.json.Value {
+    new_object().finish()
+}
+
+/// `v` with `key` set to `value`. A value that is not an object becomes one.
+pub fn with(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let o = new_object()
+    let placed = false
+    for k in keys(v) {
+        if k == key {
+            o.push(k, value)
+            placed = true
+        } else {
+            o.push(k, child(v, k))
+        }
+    }
+    if !placed { o.push(key, value) }
+    o.finish()
+}
+
+pub fn without(v: std.json.Value, key: str) -> std.json.Value {
+    let o = new_object()
+    for k in keys(v) {
+        if k != key { o.push(k, child(v, k)) }
+    }
+    o.finish()
+}
+
+/// The entries of `mine` that `base` does not hold with the same value.
+pub fn subtract(mine: std.json.Value, base: std.json.Value) -> std.json.Value {
+    let o = new_object()
+    for k in keys(mine) {
+        let value = child(mine, k)
+        let same = if base.get_view(k) is .Some(other) { other.encode() == value.encode() } else { false }
+        if !same { o.push(k, value) }
+    }
+    o.finish()
+}
+
+pub fn same(a: std.json.Value, b: std.json.Value) -> bool { a.encode() == b.encode() }

@@ -1,0 +1,157 @@
+/// Start-up: read the options, connect to Docker, then check on schedule and serve the API.
+namespace redwatch
+
+priv struct Stop { priv message: str }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let parsed: Result<Args, cli.Usage> = provide { TidyEnv } { try cli.try_parse_env_as<Args>("redwatch", VERSION) }
+    match parsed {
+        .Err(u) => cli.report(u),
+        .Ok(a) => {
+            let done: Result<u8, Stop> = provide { tls.awslc.Sys, tls.awslc.Live, std.tasks.PoolTasks, http.DnsLookup } { try start(a) }
+            match done {
+                .Ok(code) => code,
+                .Err(s) => {
+                    std.sys.Stdio.eprintln("redwatch: ${s.message}")
+                    1
+                },
+            }
+        },
+    }
+}
+
+priv fn start(a: Args) -> u8 needs { std.sys.Host, tls.Tls, std.tasks.Tasks, http.HostLookup } fails { Stop } {
+    let config = settings(a) catch { e => fail Stop { message: e.message } }
+    let files = a.tls_files() catch { e => fail Stop { message: e.message } }
+    let endpoint = Endpoint.parse(a.host, files) catch { e => fail Stop { message: e.message } }
+    provide { std.Log.Null, log.Stderr(config.log), http.TlsNone } {
+        let engine = await_docker(endpoint, a.api_version, a.health_check) catch { e => fail Stop { message: e.message } }
+        if a.health_check { return 0 }
+        provide { Docker.Live(endpoint, engine) } { watch(a, config)? }
+    }
+}
+
+priv struct Settings {
+    priv log: log.Stderr.Config
+    priv options: Options
+    priv timing: Timing
+    priv notifier: Notifier
+    priv logins: Logins
+    priv token: str
+}
+
+priv fn settings(a: Args) -> Settings needs { std.sys.Fs, std.sys.Env } fails { BadConfig } {
+    a.validate()?
+    let host = if a.notifications_hostname.is_empty() { std.sys.Env.hostname() ?? "" } else { a.notifications_hostname.clone() }
+    let notifier = Notifier {
+        targets: a.targets()?, format: a.format(), host,
+        tag: if a.notification_title_tag.is_empty() { a.notification_email_subjecttag.clone() } else { a.notification_title_tag.clone() }, skip_title: a.notification_skip_title,
+        only_failures: a.notifications_level != "info" && a.notifications_level != "debug" && a.notifications_level != "trace",
+        delay_s: if a.notifications_delay == 0 { a.notification_email_delay } else { a.notifications_delay },
+        template: a.template()?, with_report: a.notification_report,
+    }
+    notifier.try_template() catch { e => fail bad("the notification template is not valid: ${e.message}${if a.notification_report { "" } else { "; templates that use .Report need --notification-report" }}") }
+    Settings {
+        log: a.log_config()?, options: a.options()?, timing: a.timing()?, notifier, logins: read_logins(),
+        token: secret(a.http_api_token),
+    }
+}
+
+priv fn read_logins() -> Logins needs { std.sys.Fs, std.sys.Env } {
+    let dir = std.sys.Env.var("DOCKER_CONFIG") ?? ""
+    let path = if dir.is_empty() || dir == "/" { "/config.json" } else { "$dir/config.json" }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let config = std.json.Value.parse(text ?? "") ?? .Null
+    Logins {
+        global: Login { user: secret(std.sys.Env.var("REPO_USER") ?? ""), password: secret(std.sys.Env.var("REPO_PASS") ?? "") },
+        global_host: std.sys.Env.var("REPO_REGISTRY") ?? "",
+        config,
+    }
+}
+
+/// Docker may still be starting when this container does.
+priv fn await_docker(at: Endpoint, wanted: str, once: bool) -> Engine
+    needs { http.Tls, http.HostLookup, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix, std.sys.Process, std.sys.Fs }
+    fails { DockerError } {
+    let tries: u64 = if once { 1 } else { 5 }
+    for n in 1..tries {
+        let v: Result<Engine, DockerError> = try Engine.connect(at, wanted)
+        match v {
+            .Ok(found) => return found,
+            .Err(e) => std.Log.warn("${e.message}; trying again"),
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: n.to_i64() * 2_000_000_000 })
+    }
+    Engine.connect(at, wanted)?
+}
+
+priv fn watch(a: Args, s: Settings) -> u8 needs { Docker, std.Log, std.sys.Host, tls.Tls, std.tasks.Tasks, http.HostLookup } fails { Stop } {
+    provide {
+        // Gotify and registries often live on a private network, and some webhooks there use HTTP.
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
+        Mailer.Live, Registry.Live, Keychain.Live(s.logins), Watch.Live(a.filter(), s.options, s.notifier),
+    } {
+        let scheduled = !a.http_api_update || a.http_api_periodic_polls
+        if a.single_run() {
+            std.Log.info("Redwatch $VERSION. ${a.filter().describe()}. Running once")
+            let r = Watch.check([]) catch { e => fail Stop { message: e.message } }
+            if !a.porcelain.is_empty() {
+                std.sys.Stdio.write_out(r.porcelain()) catch { _ => fail Stop { message: "could not write the results" } }
+            }
+            return if r.count(.Failed) > 0 { 1 } else { 0 }
+        }
+        recover(a.scope)
+        // Opened first, so that a stop request during a session is not lost.
+        let signals = std.sys.Signals.open([.Int, .Term]) catch { _ => fail Stop { message: "could not listen for stop signals" } }
+        defer { let _ = try signals.close() }
+
+        let now = std.sys.Clock.wall().ns
+        let next: Option<i64> = if !scheduled { .None } else if a.update_on_start { .Some(now) } else { upcoming(s.timing) }
+        let plan = if next is .Some(at) { "First check in ${human_duration(((at - now) / 1_000_000_000).to_u64())}" } else { "Checks run only when asked for over HTTP" }
+        let hello = "Redwatch $VERSION. ${a.filter().describe()}. $plan"
+        std.Log.info(hello)
+        if !a.no_startup_message { s.notifier.hello(hello) }
+
+        if a.http_api_update || a.http_api_metrics {
+            let listener = http.listen_on(http.ANY_ADDR, a.http_api_port) catch { _ => fail Stop { message: "could not listen on port ${a.http_api_port}" } }
+            defer std.sys.Net.close_quiet(move listener)
+            std.Log.info("The HTTP API listens on port ${a.http_api_port}")
+            provide { Api(s.token, a.http_api_update, a.http_api_metrics) } {
+                http.serve_on_signals(listener, signals, http.ServeOptions { addr: http.ANY_ADDR, tick_ms: .Some(1000) }, { _ =>
+                    next = run_if_due(next, s.timing)
+                    .Continue
+                }) catch {
+                    std.sys.IoError { kind, path } => fail Stop { message: "the HTTP API stopped: $kind $path" },
+                    _ => fail Stop { message: "the HTTP API has conflicting addresses" },
+                }
+            }
+        } else {
+            loop {
+                next = run_if_due(next, s.timing)
+                let left: i64 = if next is .Some(at) { at - std.sys.Clock.wall().ns } else { 3_600_000_000_000 }
+                // Waking at least once a minute keeps the schedule right when the clock changes.
+                let pause = if left < 0 { 0 } else if left > 60_000_000_000 { 60_000_000_000 } else { left }
+                let got = std.sys.Signals.wait(signals, .Some(pause.to_u64())) catch { _ => fail Stop { message: "could not wait for the next check" } }
+                if got.is_some() { break }
+            }
+        }
+        std.Log.info("Redwatch is stopping")
+        0
+    }
+}
+
+priv fn upcoming(t: Timing) -> Option<i64> needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset: Option<i64> = try std.sys.Clock.zone_offset(now)
+    t.next(now.ns, offset ?? 0)
+}
+
+priv fn run_if_due(next: Option<i64>, t: Timing) -> Option<i64> needs { Watch, std.Log, std.sys.Clock } {
+    if next is .Some(at) {
+        if at > std.sys.Clock.wall().ns { return next }
+        let done: Result<Report, DockerError> = try Watch.check([])
+        if done is .Err(e) { std.Log.error("The check could not run: ${e.message}") }
+        return upcoming(t)
+    }
+    .None
+}

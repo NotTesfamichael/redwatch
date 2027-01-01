@@ -1,0 +1,57 @@
+namespace redwatch
+
+priv fn parsed(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn full() -> Container {
+    let info = parsed(r#"{"Id":"0123456789abcdef","Name":"/web","Image":"sha256:old","State":{"Running":true},
+      "Config":{"Image":"app:1","Hostname":"0123456789ab","User":"","WorkingDir":"/srv","Env":["PATH=/bin","MODE=prod"],
+        "Cmd":["serve"],"Entrypoint":["/app"],"Labels":{"from":"image","mine":"yes"},"ExposedPorts":{"80/tcp":{},"9000/tcp":{}},
+        "Healthcheck":{"Test":["CMD","ok"],"Interval":5},"FutureField":{"deep":[1,2.50]}},
+      "HostConfig":{"NetworkMode":"front","PortBindings":{"80/tcp":[{"HostPort":"8080"}]},"Binds":["data:/data/"],"Links":["/db:/web/database"],"NewKnob":7},
+      "Mounts":[{"Type":"volume","Name":"data","Destination":"/data"},{"Type":"volume","Name":"f00d","Destination":"/cache"}],
+      "NetworkSettings":{"Networks":{"front":{"Aliases":["web","0123456789ab"],"IPAMConfig":{"IPv4Address":"10.0.0.9"},"MacAddress":"02:42:0a:00:00:09","IPAddress":"10.0.0.9","NetworkID":"n1"},
+        "back":{"Aliases":null,"MacAddress":"aa:bb:cc:dd:ee:ff","IPAddress":"10.1.0.2"}}}}"#)
+    let image = parsed(r#"{"Id":"sha256:old","Config":{"WorkingDir":"/srv","User":"","Env":["PATH=/bin"],"Cmd":["serve"],"Entrypoint":["/app"],"Labels":{"from":"image"},"ExposedPorts":{"80/tcp":{}},"Healthcheck":{"Test":["CMD","ok"],"Interval":30}}}"#)
+    Container.from_inspect(info, .Some(image))
+}
+
+test "image defaults are left to the new image and choices are kept" {
+    let cfg = create_config(full())
+    for gone in ["WorkingDir", "User", "Cmd", "Entrypoint", "Hostname"] { assert cfg.get_view(gone) is .None }
+    assert json.texts(cfg, "Env") == ["MODE=prod"]
+    assert json.child(cfg, "Labels").encode() == r#"{"mine":"yes"}"#
+    assert json.child(cfg, "Healthcheck").encode() == r#"{"Interval":5}"#
+    assert json.keys(json.child(cfg, "ExposedPorts")) == ["9000/tcp", "80/tcp"]
+    assert json.text(cfg, "Image") == "app:1"
+}
+
+test "settings this program does not know survive unchanged" {
+    assert json.child(create_config(full()), "FutureField").encode() == r#"{"deep":[1,2.50]}"#
+    assert json.child(create_host_config(full(), true), "NewKnob").encode() == "7"
+}
+
+test "a changed command stays even when the entrypoint is the image's" {
+    let c = full()
+    c.info = json.with(c.info, "Config", json.with(c.config(), "Cmd", json.list_of(["other"])))
+    assert json.texts(create_config(c), "Cmd") == ["other"]
+    assert create_config(c).get_view("Entrypoint") is .None
+}
+
+test "unnamed volumes are kept unless asked otherwise" {
+    assert json.texts(create_host_config(full(), true), "Binds") == ["data:/data/", "f00d:/cache"]
+    assert json.texts(create_host_config(full(), false), "Binds") == ["data:/data/"]
+    assert json.texts(create_host_config(full(), true), "Links") == ["db:database"]
+}
+
+test "networks keep aliases and fixed addresses but not assigned ones" {
+    let ends = create_endpoints(full())
+    assert json.child(ends, "front").encode() == r#"{"IPAMConfig":{"IPv4Address":"10.0.0.9"},"Aliases":["web"]}"#
+    assert json.child(ends, "back").encode() == r#"{"MacAddress":"aa:bb:cc:dd:ee:ff"}"#
+}
+
+test "a container inside another one's network has no ports, host name or networks" {
+    let c = full()
+    c.info = json.with(c.info, "HostConfig", json.with(c.host_config(), "NetworkMode", json.str_value("container:vpn")))
+    assert create_config(c).get_view("ExposedPorts") is .None && create_config(c).get_view("Hostname") is .None
+    assert json.keys(create_endpoints(c)).is_empty()
+}

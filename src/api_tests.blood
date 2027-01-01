@@ -1,0 +1,40 @@
+namespace redwatch
+
+test "tokens have to match in full" {
+    assert token_matches(.Some("abc"), "abc")
+    assert !token_matches(.Some("ab"), "abc") && !token_matches(.None, "abc") && !token_matches(.Some(""), "")
+}
+
+test "images come from every image parameter" {
+    assert images_in("image=a,b&x=1&image=ghcr.io%2Fme%2Fapp") == ["a", "b", "ghcr.io/me/app"]
+    assert images_in("").is_empty()
+}
+
+test "metrics carry the last session" {
+    let c = Counters {}
+    c.add(Report { entries: [Entry { id: "1", name: "a", image: "a", old_image: "x", new_image: "y", state: .Stale }] })
+    let text = c.text()
+    for line in ["redwatch_containers_scanned 1\n", "redwatch_containers_updated 1\n", "redwatch_containers_update_available 1\n", "redwatch_scans_total 1\n"] { assert text.contains(line) }
+}
+
+layer StillWatch: Watch {
+    fn check(images: Vec<str>) -> Report fails { DockerError } {
+        if images.contains("down") { fail DockerError { status: 0, message: "no engine" } }
+        Report {}
+    }
+    fn counters() -> Counters { Counters { scans: 7 } }
+}
+
+priv fn ask_api(method: http.Method, target: str, token: str) -> http.Response needs { http.App } {
+    http.call(method, target, "Authorization: Bearer $token\r\n")
+}
+
+test "the api answers only with the token, on the routes that are switched on" {
+    provide { StillWatch, std.Log.Null, Api("T", true, true) } {
+        assert ask_api(.Get, "/v1/metrics", "no").status == 401 && ask_api(.Post, "/v1/update", "").status == 401
+        assert ask_api(.Get, "/v1/metrics", "T").status == 200
+        assert ask_api(.Get, "/v1/update", "T").status == 200 && ask_api(.Post, "/v1/update", "T").status == 200
+        assert ask_api(.Post, "/v1/update?image=down", "T").status == 502 && ask_api(.Get, "/", "T").status == 404
+    }
+    provide { StillWatch, std.Log.Null, Api("T", false, true) } { assert ask_api(.Get, "/v1/update", "T").status == 404 }
+}

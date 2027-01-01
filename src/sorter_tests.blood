@@ -1,0 +1,19 @@
+namespace redwatch
+
+priv fn needing(name: str, needs: str) -> Container {
+    sample(name, r#"{"Labels":{"redwatch.depends-on":"X"}}"#.replace("X", needs))
+}
+
+test "dependencies restart first and the chain is marked" {
+    let cs: Vec<Container> = [needing("web", "api"), needing("api", "db"), sample("db"), sample("other")]
+    let order = restart_order(cs)?
+    assert order == [2, 1, 0, 3]
+    cs[2].stale = true
+    mark_linked(mut cs, order)
+    assert cs[0].linked && cs[1].linked && !cs[2].linked && !cs[3].linked
+}
+
+test "a loop is reported" {
+    let cs: Vec<Container> = [needing("a", "b"), needing("b", "a")]
+    assert (try restart_order(cs)) is .Err(_)
+}

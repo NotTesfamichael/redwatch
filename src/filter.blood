@@ -1,0 +1,65 @@
+/// Which containers a session looks at.
+namespace redwatch
+
+pub struct Filter {
+    /// Names or regular expressions; empty selects every name.
+    pub names: Vec<str> = []
+    pub disabled: Vec<str> = []
+    /// Only containers that carry an enable label.
+    pub label_enable: bool = false
+    pub scope_name: str = ""
+    /// Repositories to restrict to, as the HTTP API asks for; empty selects every image.
+    pub images: Vec<str> = []
+}
+
+/// A pattern has to cover the whole name, with or without Docker's leading slash.
+priv fn name_matches(pattern: str, name: str) -> bool {
+    let bare = if pattern.starts_with("/") { pattern[1..].clone() } else { pattern.clone() }
+    if bare == name { return true }
+    // Start-up already refused patterns that do not compile.
+    let made: Option<regex.Matcher> = try regex.Matcher.compile("/?(?:$pattern)", regex.CompileOptions {})
+    if made is .Some(m) { m.matches(name) || m.matches("/$name") } else { false }
+}
+
+/// The repository part of an image name, so `localhost:5000/app:1` gives `localhost:5000/app`.
+pub fn repository_of(image: str) -> str {
+    let named = with_default_tag(image)
+    let parts = named.split("@")
+    let cut = parts[0].len()
+    let i: u64 = 0
+    while i < parts[0].len() {
+        let b = parts[0].byte(i)
+        if b == ':' { cut = i }
+        if b == '/' { cut = parts[0].len() }
+        i += 1
+    }
+    parts[0][0..cut].clone()
+}
+
+pub fn Filter.accepts(f: Filter, c: Container) -> bool {
+    if c.is_one_off() { return false }
+    let enabled = c.bool_label("enable")
+    if enabled == Option.Some(false) { return false }
+    if f.label_enable && enabled.is_none() { return false }
+    if !f.scope_name.is_empty() && c.scope_name() != f.scope_name { return false }
+    for name in f.disabled {
+        if bare_name(name) == c.name { return false }
+    }
+    if !f.names.is_empty() && !f.names.any({ n => name_matches(n, c.name) }) { return false }
+    if !f.images.is_empty() {
+        let mine = repository_of(c.image_name())
+        if !f.images.any({ i => repository_of(i) == mine }) { return false }
+    }
+    true
+}
+
+pub fn Filter.describe(f: Filter) -> str {
+    let parts: Vec<str> = []
+    if !f.names.is_empty() { parts.push("named ${std.text.join(f.names, " or ")}") }
+    if !f.disabled.is_empty() { parts.push("not named ${std.text.join(f.disabled, " or ")}") }
+    if f.label_enable { parts.push("with the enable label") }
+    if f.scope_name == "none" { parts.push("without a scope") }
+    else if !f.scope_name.is_empty() { parts.push("in scope ${f.scope_name}") }
+    if parts.is_empty() { "Checking all containers, except those disabled by label" }
+    else { "Only checking containers ${std.text.join(parts, ", ")}" }
+}

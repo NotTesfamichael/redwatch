@@ -1,0 +1,42 @@
+namespace redwatch
+
+pub fn sample(name: str, config: str = "{}", host: str = "{}") -> Container {
+    let text = r#"{"Id":"id-NAME","Name":"/NAME","Image":"sha256:old","State":{"Running":true},"Config":CONFIG,"HostConfig":HOST}"#
+    let filled = text.replace("NAME", name).replace("CONFIG", config).replace("HOST", host)
+    Container.from_inspect(std.json.Value.parse(filled) ?? .Null, .Some(std.json.Value.parse(r#"{"Id":"sha256:old","Config":{}}"#) ?? .Null))
+}
+
+test "names lose the slash and images gain a tag" {
+    let c = sample("web", r#"{"Image":"nginx"}"#)
+    assert c.name == "web" && c.image_name() == "nginx:latest" && c.is_running()
+}
+
+test "labels are read by their ending" {
+    let c = sample("web", r#"{"Labels":{"redwatch.enable":"false","redwatch.scope":"a","enable":"true"}}"#)
+    assert c.bool_label("enable") == Option.Some(false)
+    assert c.scope_name() == "a" && sample("x").scope_name() == "none"
+}
+
+test "an option and a label combine, and precedence can favour the label" {
+    let c = sample("web", r#"{"Labels":{"redwatch.monitor-only":"false"}}"#)
+    assert c.switched("monitor-only", true, false)
+    assert !c.switched("monitor-only", true, true)
+    assert sample("x").switched("monitor-only", true, true)
+}
+
+test "links come from the label, legacy links and a shared network" {
+    assert sample("a", r#"{"Labels":{"redwatch.depends-on":"/db, cache"}}"#).links() == ["db", "cache"]
+    assert sample("a", "{}", r#"{"Links":["/db:/a/db"],"NetworkMode":"container:vpn"}"#).links() == ["db", "vpn"]
+}
+
+test "compose dependencies stay inside one project" {
+    let app = sample("p-app-1", r#"{"Labels":{"com.docker.compose.project":"p","com.docker.compose.depends_on":"db:service_healthy:false"}}"#)
+    let db = sample("p-db-1", r#"{"Labels":{"com.docker.compose.project":"p","com.docker.compose.service":"db"}}"#)
+    let other = sample("q-db-1", r#"{"Labels":{"com.docker.compose.project":"q","com.docker.compose.service":"db"}}"#)
+    assert app.depends_on(db) && !app.depends_on(other) && !db.depends_on(app)
+}
+
+test "pinned images are recognised" {
+    assert sample("a", r#"{"Image":"nginx@sha256:abc"}"#).is_pinned()
+    assert !sample("a", r#"{"Image":"nginx:1"}"#).is_pinned()
+}

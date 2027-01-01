@@ -1,0 +1,37 @@
+/// Restart order: a container comes after everything it depends on.
+namespace redwatch
+
+pub struct Cycle { pub name: str }
+
+/// Positions in `cs`, dependencies first and otherwise in the given order.
+pub fn restart_order(cs: Vec<Container>) -> Vec<u64> fails { Cycle } {
+    let out: Vec<u64> = []
+    // 0 is not visited, 1 is on the current path, 2 is placed.
+    let state: Vec<u8> = Vec.filled(cs.len(), 0)
+    for i in 0..cs.len() { visit(cs, i, mut state, mut out)? }
+    out
+}
+
+priv fn visit(cs: Vec<Container>, i: u64, mut state: Vec<u8>, mut out: Vec<u64>) fails { Cycle } {
+    if state[i] == 2 { return }
+    if state[i] == 1 { fail Cycle { name: cs[i].name.clone() } }
+    state[i] = 1
+    for j in 0..cs.len() {
+        if cs[i].depends_on(cs[j]) { visit(cs, j, mut state, mut out)? }
+    }
+    state[i] = 2
+    out.push(i)
+}
+
+/// Marks everything that depends, directly or not, on a container about to be replaced. `order`
+/// puts dependencies first, so one pass reaches the whole chain.
+pub fn mark_linked(mut cs: Vec<Container>, order: Vec<u64>) {
+    for i in order {
+        if cs[i].stale { continue }
+        let needed = false
+        for j in 0..cs.len() {
+            if cs[j].to_restart() && cs[i].depends_on(cs[j]) { needed = true }
+        }
+        cs[i].linked = needed
+    }
+}

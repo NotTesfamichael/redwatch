@@ -1,0 +1,165 @@
+/// What a session did, container by container.
+namespace redwatch
+
+@derive(Eq, Show, Copy)
+pub enum State {
+    /// Already on the newest image.
+    Fresh,
+    Updated,
+    /// A newer image exists, and the settings say to leave the container alone.
+    Stale,
+    /// Recreated only because something it depends on was.
+    Restarted,
+    Skipped,
+    Failed,
+}
+
+pub fn State.name(s: State) -> str {
+    match s {
+        .Fresh => "Fresh", .Updated => "Updated", .Stale => "Stale",
+        .Restarted => "Restarted", .Skipped => "Skipped", .Failed => "Failed",
+    }
+}
+
+pub struct Entry {
+    pub id: str
+    pub name: str
+    pub image: str
+    pub old_image: str
+    pub new_image: str
+    pub state: State = .Fresh
+    pub error: str = ""
+    /// The new image could not run, so trying it again would only interrupt the container.
+    pub broken_image: bool = false
+}
+
+pub struct Report { pub entries: Vec<Entry> = [] }
+
+pub fn Report.count(r: Report, state: State) -> u64 {
+    let n: u64 = 0
+    for e in r.entries {
+        if e.state == state { n += 1 }
+    }
+    n
+}
+
+pub fn Report.scanned(r: Report) -> u64 { r.entries.len() - r.count(.Skipped) }
+/// Whether there is anything to tell a person about.
+pub fn Report.is_news(r: Report) -> bool { r.count(.Updated) + r.count(.Stale) + r.count(.Failed) > 0 }
+
+pub fn Entry.line(e: Entry) -> str {
+    match e.state {
+        .Updated => "${e.name} (${e.image}): ${short_id(e.old_image)} updated to ${short_id(e.new_image)}",
+        .Stale => "${e.name} (${e.image}): update available, ${short_id(e.old_image)} to ${short_id(e.new_image)}",
+        _ => if e.error.is_empty() { "${e.name} (${e.image}): ${e.state.name()}" } else { "${e.name} (${e.image}): ${e.state.name()}: ${e.error}" },
+    }
+}
+
+/// The default notification text.
+pub fn Report.text(r: Report) -> str {
+    let out = "${r.scanned()} Scanned, ${r.count(.Updated)} Updated, ${r.count(.Failed)} Failed"
+    for state in [State.Updated, State.Stale, State.Restarted, State.Fresh, State.Skipped, State.Failed] {
+        for e in r.entries {
+            if e.state == state { out.push("\n- ${e.line()}") }
+        }
+    }
+    out
+}
+
+/// The `porcelain.v1` format, for scripts.
+pub fn Report.porcelain(r: Report) -> str {
+    if r.entries.is_empty() { return "no containers matched filter\n" }
+    let out = ""
+    for e in r.entries {
+        out.push("${e.name} (${e.image}): ${e.state.name()}")
+        if !e.error.is_empty() { out.push(" Error: ${e.error}") }
+        out.push("\n")
+    }
+    out
+}
+
+/// The `json.v1` format.
+pub fn Report.json(r: Report, title: str, host: str) -> std.json.Value {
+    let groups = json.empty_object()
+    for (key, states) in groups_of() {
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for e in r.entries {
+            if !states.contains(e.state) { continue }
+            let o = json.empty_object()
+            let fields: Vec<(str, str)> = [
+                ("id", short_id(e.id)), ("name", e.name.clone()), ("currentImageId", short_id(e.old_image)),
+                ("latestImageId", short_id(e.new_image)), ("imageName", e.image.clone()), ("state", "${e.state.name()}"),
+            ]
+            for (k, v) in fields { o = json.with(o, k, json.str_value(v)) }
+            if !e.error.is_empty() { o = json.with(o, "error", json.str_value(e.error)) }
+            items.push(o)
+        }
+        groups = json.with(groups, key, .List { items })
+    }
+    let out = json.with(json.empty_object(), "report", groups)
+    out = json.with(out, "title", json.str_value(title))
+    out = json.with(out, "host", json.str_value(host))
+    json.with(out, "entries", json.list_of([]))
+}
+
+/// The fields a custom template can use for one container.
+priv fn Entry.fields(e: Entry) -> std.json.Value {
+    let o = json.empty_object()
+    for (k, v) in [
+        ("ID", e.id.clone()), ("Name", e.name.clone()), ("CurrentImageID", e.old_image.clone()), ("LatestImageID", e.new_image.clone()),
+        ("ImageName", e.image.clone()), ("State", e.state.name()), ("Error", e.error.clone()),
+    ] { o = json.with(o, k, json.str_value(v)) }
+    o
+}
+
+/// One line of news, as a template sees it.
+pub fn news_line(message: str, level: str, time: str) -> std.json.Value {
+    let o = json.empty_object()
+    for (k, v) in [("Message", message.clone()), ("Level", level.clone()), ("Time", time.clone())] { o = json.with(o, k, json.str_value(v)) }
+    json.with(o, "Data", json.empty_object())
+}
+
+/// What a template starts from when it is given no session report: the lines worth telling.
+pub fn Report.news(r: Report, time: str) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for e in r.entries {
+        if e.state == .Updated || e.state == .Stale { items.push(news_line(e.line(), "info", time)) }
+        if e.state == .Failed { items.push(news_line(e.line(), "error", time)) }
+    }
+    .List { items }
+}
+
+/// What a template starts from with `--notification-report`.
+pub fn Report.data(r: Report, title: str, host: str, time: str) -> std.json.Value {
+    let groups = json.empty_object()
+    for (key, states) in groups_of() {
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for e in r.entries {
+            if states.contains(e.state) { items.push(e.fields()) }
+        }
+        groups = json.with(groups, "${std.text.ascii_upper_str(key[0..1].clone())}${key[1..]}", .List { items })
+    }
+    let all: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for e in r.entries { all.push(e.fields()) }
+    template_root(title, host, r.news(time), json.with(groups, "All", .List { items: all }), r.json(title, host))
+}
+
+/// `plain` is what `ToJSON` prints for the whole.
+pub fn template_root(title: str, host: str, entries: std.json.Value, report: std.json.Value, plain: std.json.Value) -> std.json.Value {
+    let o = json.with(json.empty_object(), "Title", json.str_value(title))
+    o = json.with(o, "Host", json.str_value(host))
+    o = json.with(o, "Entries", entries)
+    o = json.with(o, "Report", report)
+    json.with(o, "_json", plain)
+}
+
+priv fn groups_of() -> Vec<(str, Vec<State>)> {
+    [
+        ("scanned", [State.Fresh, State.Updated, State.Stale, State.Restarted, State.Failed]),
+        ("updated", [State.Updated]),
+        ("failed", [State.Failed]),
+        ("skipped", [State.Skipped]),
+        ("stale", [State.Stale]),
+        ("fresh", [State.Fresh, State.Restarted]),
+    ]
+}

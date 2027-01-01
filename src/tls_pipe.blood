@@ -1,0 +1,113 @@
+/// A TLS connection carried by the `openssl` program. Blood's own TLS has no client certificates,
+/// which Docker asks for, and no TLS 1.2, which older mail servers still need.
+namespace redwatch
+
+@derive(Eq)
+pub struct TlsFiles {
+    /// Trusted certificates; the system's when empty.
+    pub ca: str = ""
+    pub cert: str = ""
+    pub key: str = ""
+}
+
+pub struct PipeError { pub message: str }
+
+const SYSTEM_CA: str = "/etc/ssl/certs/ca-certificates.crt"
+
+/// A file that cannot be looked at is as good as absent.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let found: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    found is .Ok(yes_it_is) && yes_it_is
+}
+
+/// The certificate and the host name are always checked. `mail` starts in plain SMTP and switches.
+pub fn openssl_args(host: str, port: u16, files: TlsFiles, mail: bool) -> Vec<str> {
+    let ip = (try std.sys.SocketAddr.parse("$host:1")) is .Ok(_)
+    let out: Vec<str> = ["s_client", "-quiet", "-connect", "$host:$port", "-verify_return_error", "-verify", "8"]
+    let more: Vec<str> = if ip { ["-verify_ip", host.clone()] } else { ["-servername", host.clone(), "-verify_hostname", host.clone()] }
+    if !files.ca.is_empty() {
+        for a in ["-CAfile", files.ca.clone(), "-no-CApath", "-no-CAstore"] { more.push(a.clone()) }
+    }
+    if !files.cert.is_empty() {
+        for a in ["-cert", files.cert.clone(), "-key", files.key.clone()] { more.push(a.clone()) }
+    }
+    if mail {
+        for a in ["-starttls", "smtp", "-name", "redwatch"] { more.push(a.clone()) }
+    }
+    for a in more { out.push(a.clone()) }
+    out
+}
+
+pub fn open_pipe(host: str, port: u16, files: TlsFiles, mail: bool) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Fs } fails { PipeError } {
+    let known = files.clone()
+    if known.ca.is_empty() && is_file(SYSTEM_CA) { known.ca = SYSTEM_CA.clone() }
+    let cmd = std.sys.command("openssl")
+    cmd.args = openssl_args(host, port, known, mail)
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    std.sys.spawn_io(cmd, options) catch { e => fail PipeError { message: "could not run openssl: ${e.kind}" } }
+}
+
+/// Why the connection ended early, from what openssl printed.
+pub fn pipe_problem(stderr: str) -> str {
+    let last = ""
+    for line in stderr.lines() {
+        if line.contains("verify error:") {
+            let at: Option<u64> = try line.find("num=")
+            return "the certificate was refused (${if at is .Some(i) { line[i..].clone() } else { line.clone() }})"
+        }
+        if line.contains("rror") && last.is_empty() {
+            // `thread:error:code:library:function:reason:file:line:`
+            let parts = line.split(":")
+            last = if parts.len() > 5 && parts[1] == "error" { parts[5].clone() } else { line.trim() }
+        }
+    }
+    if last.is_empty() { "the connection was closed" } else { last }
+}
+
+priv fn stderr_of(mut c: std.sys.IoChild) -> str {
+    let all = ""
+    for _ in 0..50 {
+        let into = std.bytes.Bytes.new()
+        let n: Option<u64> = try c.read_stderr_within(mut into, 200_000_000)
+        if (n ?? 0) == 0 { break }
+        all.push(std.text.from_utf8_lossy(into.view_of()))
+    }
+    all
+}
+
+/// Sends `request` and reads until the other side closes.
+pub fn pipe_exchange(host: str, port: u16, files: TlsFiles, request: str, limit_ms: u64) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { PipeError } {
+    let c = open_pipe(host, port, files, false)?
+    let deadline = std.sys.Clock.now() + limit_ms * 1_000_000
+    let got = std.bytes.Bytes.new()
+    let problem = ""
+    let sent: Result<(), std.sys.IoError> = try c.write_all(std.bytes.of_str(request))
+    if sent is .Ok(_) {
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= deadline {
+                problem = "it took too long to answer"
+                break
+            }
+            let n: Result<u64, std.sys.IoError> = try c.read_stdout_within(mut got, deadline - now)
+            match n {
+                .Ok(0) => break,
+                .Ok(_) => (),
+                .Err(e) => {
+                    problem = "${e.kind}"
+                    break
+                },
+            }
+            if got.len() > 64 * 1024 * 1024 {
+                problem = "the answer is too large"
+                break
+            }
+        }
+    }
+    if problem.is_empty() && got.len() == 0 { problem = pipe_problem(stderr_of(mut c)) }
+    c.abort()
+    if !problem.is_empty() { fail PipeError { message: problem } }
+    got.view_of().to_vec()
+}

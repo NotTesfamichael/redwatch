@@ -1,0 +1,59 @@
+/// Image references such as `nginx`, `ghcr.io/me/app:1.2` or `app@sha256:...`.
+namespace redwatch
+
+@derive(Eq, Show)
+pub struct Reference {
+    /// The registry's host, `docker.io` when the name has none.
+    pub domain: str
+    /// The repository without the host, such as `library/nginx`.
+    pub path: str
+    pub tag: str = "latest"
+    /// `sha256:...` when the reference is pinned.
+    pub digest: str = ""
+}
+
+/// The first part of a name is a host only if it could not be a Docker Hub user.
+priv fn is_host(part: str) -> bool {
+    part.contains(".") || part.contains(":") || part == "localhost"
+}
+
+pub fn Reference.parse(name: str) -> Reference fails { std.Malformed } {
+    if name.is_empty() || name.contains(" ") { fail std.Malformed { at: 0 } }
+    let rest = name.clone()
+    let digest = ""
+    if (try rest.find("@")) is .Ok(at) {
+        digest = rest[at + 1..].clone()
+        rest = name[0..at].clone()
+    }
+    let domain = "docker.io"
+    if (try rest.find("/")) is .Ok(slash) {
+        let first = rest[0..slash].clone()
+        if is_host(first) {
+            domain = first
+            let tail = rest[slash + 1..].clone()
+            rest = tail
+        }
+    }
+    let tag = "latest"
+    if (try rest.find(":")) is .Ok(colon) {
+        tag = rest[colon + 1..].clone()
+        let head = rest[0..colon].clone()
+        rest = head
+    }
+    if rest.is_empty() || tag.is_empty() { fail std.Malformed { at: 0 } }
+    if domain == "index.docker.io" { domain = "docker.io" }
+    if domain == "docker.io" && !rest.contains("/") { rest = "library/$rest" }
+    Reference { domain, path: rest, tag, digest }
+}
+
+/// The host that answers registry requests for this image.
+pub fn Reference.host(r: Reference) -> str {
+    if r.domain == "docker.io" { "index.docker.io" } else { r.domain.clone() }
+}
+
+/// `name` with `:latest` added when it has neither a tag nor a digest.
+pub fn with_default_tag(name: str) -> str {
+    let last = name.clone()
+    for part in name.split("/") { last = part.clone() }
+    if last.contains(":") || name.contains("@") { name.clone() } else { "$name:latest" }
+}

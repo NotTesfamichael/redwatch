@@ -1,0 +1,25 @@
+namespace redwatch
+
+test "a bare name is an official Docker Hub image" {
+    assert Reference.parse("nginx")? == Reference { domain: "docker.io", path: "library/nginx" }
+    assert Reference.parse("nginx")?.host() == "index.docker.io"
+}
+
+test "a registry port is not a tag" {
+    let r = Reference.parse("localhost:5000/team/app")?
+    assert r.domain == "localhost:5000" && r.path == "team/app" && r.tag == "latest"
+    assert Reference.parse("localhost:5000/team/app:2")?.tag == "2"
+    assert with_default_tag("localhost:5000/app") == "localhost:5000/app:latest"
+    assert with_default_tag("nginx:1.27") == "nginx:1.27"
+}
+
+test "a user repository keeps its path and a digest is kept" {
+    let r = Reference.parse("me/app:1@sha256:abc")?
+    assert r.path == "me/app" && r.tag == "1" && r.digest == "sha256:abc"
+}
+
+test "an empty or spaced name is refused" {
+    assert (try Reference.parse("")) is .Err(_)
+    assert (try Reference.parse("a b")) is .Err(_)
+    assert (try Reference.parse("nginx:")) is .Err(_)
+}

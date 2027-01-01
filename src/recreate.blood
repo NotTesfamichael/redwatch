@@ -1,0 +1,143 @@
+/// Turns the description of a running container into a request that creates its replacement.
+namespace redwatch
+
+/// Docker reports the image's defaults mixed with what the user chose. Sending the defaults back
+/// would freeze them, so only the user's choices are kept and the new image supplies the rest.
+pub fn create_config(c: Container) -> std.json.Value {
+    let cfg = c.config()
+    let base: std.json.Value = if c.image is .Some(image) { json.child(image, "Config") } else { .Null }
+    let host = c.host_config()
+    let mode = json.text(host, "NetworkMode")
+    let shares_network = mode.starts_with("container:")
+
+    for key in ["WorkingDir", "User", "StopSignal", "ArgsEscaped", "Shell"] {
+        if json.same(json.child(cfg, key), json.child(base, key)) { cfg = json.without(cfg, key) }
+    }
+    // Cmd only falls back to the image's when the entrypoint does too.
+    if json.same(json.child(cfg, "Entrypoint"), json.child(base, "Entrypoint")) {
+        if json.same(json.child(cfg, "Cmd"), json.child(base, "Cmd")) { cfg = json.without(cfg, "Cmd") }
+        cfg = json.without(cfg, "Entrypoint")
+    }
+    if json.child(cfg, "Healthcheck").is_object() {
+        let own = json.subtract(json.child(cfg, "Healthcheck"), json.child(base, "Healthcheck"))
+        cfg = if json.keys(own).is_empty() { json.without(cfg, "Healthcheck") } else { json.with(cfg, "Healthcheck", own) }
+    }
+    let base_env = json.texts(base, "Env")
+    let env: Vec<str> = []
+    for e in json.texts(cfg, "Env") {
+        if !base_env.contains(e) { env.push(e.clone()) }
+    }
+    cfg = json.with(cfg, "Env", json.list_of(env))
+    cfg = json.with(cfg, "Labels", json.subtract(json.child(cfg, "Labels"), json.child(base, "Labels")))
+    cfg = json.with(cfg, "Volumes", json.subtract(json.child(cfg, "Volumes"), json.child(base, "Volumes")))
+
+    let ports = json.subtract(json.child(cfg, "ExposedPorts"), json.child(base, "ExposedPorts"))
+    for port in json.keys(json.child(host, "PortBindings")) { ports = json.with(ports, port, json.empty_object()) }
+    // Docker refuses ports on a container that borrows another one's network.
+    cfg = if shares_network { json.without(cfg, "ExposedPorts") } else { json.with(cfg, "ExposedPorts", ports) }
+
+    // Docker names an unnamed host after the container, so that name must not outlive it.
+    let uts = json.text(host, "UTSMode")
+    if shares_network || mode == "host" || uts == "host" || json.text(cfg, "Hostname") == short_id(c.id) {
+        cfg = json.without(cfg, "Hostname")
+    }
+    // Endpoints carry the address on current API versions.
+    cfg = json.without(cfg, "MacAddress")
+    json.with(cfg, "Image", json.str_value(c.image_name()))
+}
+
+/// Where a `source:target[:options]` bind or a mount object lands, without a trailing slash.
+priv fn mount_points(host: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for bind in json.texts(host, "Binds") {
+        let parts = bind.split(":")
+        out.push(tidy_path(if parts.len() > 1 { parts[1].clone() } else { parts[0].clone() }))
+    }
+    let mounts = json.child(host, "Mounts")
+    for i in 0..mounts.len() {
+        if mounts.at_view(i) is .Some(m) { out.push(tidy_path(json.text(m, "Target"))) }
+    }
+    for path in json.keys(json.child(host, "Tmpfs")) { out.push(tidy_path(path)) }
+    out
+}
+
+priv fn tidy_path(p: str) -> str {
+    if p.len() > 1 && p.ends_with("/") { p[0..p.len() - 1].clone() } else { p.clone() }
+}
+
+/// `keep_volumes` carries volumes without a name over to the replacement, as Compose does. A new
+/// container would otherwise start with empty ones.
+pub fn create_host_config(c: Container, keep_volumes: bool) -> std.json.Value {
+    let host = c.host_config()
+    let links: Vec<str> = []
+    for link in json.texts(host, "Links") {
+        let parts = link.split(":")
+        let alias = parts[parts.len() - 1].split("/")
+        links.push("${bare_name(parts[0])}:${alias[alias.len() - 1]}")
+    }
+    if !links.is_empty() { host = json.with(host, "Links", json.list_of(links)) }
+    let ipc = json.text(host, "IpcMode")
+    if ipc == "host" || ipc == "none" { host = json.without(host, "ShmSize") }
+
+    if keep_volumes && !c.auto_removes() && json.texts(host, "VolumesFrom").is_empty() {
+        let taken = mount_points(host)
+        let binds = json.texts(host, "Binds")
+        let before = binds.len()
+        let mounts = json.child(c.info, "Mounts")
+        for i in 0..mounts.len() {
+            if mounts.at_view(i) is .Some(m) {
+                let target = json.text(m, "Destination")
+                let volume = json.text(m, "Name")
+                if json.text(m, "Type") == "volume" && !volume.is_empty() && !taken.contains(tidy_path(target)) {
+                    binds.push("$volume:$target")
+                }
+            }
+        }
+        if binds.len() > before { host = json.with(host, "Binds", json.list_of(binds)) }
+    }
+    host
+}
+
+/// Docker derives this address from the IPv4 address, so it belongs to the old container only.
+priv fn is_generated_mac(mac: str, ip: str) -> bool {
+    let out = "02:42"
+    for part in ip.split(".") {
+        let n: Option<u64> = try std.num.parse_u64(part)
+        if n is .Some(v) && v < 256 { out.push(":${std.enc.hex_str([v.to_u8()])}") } else { return false }
+    }
+    mac == out
+}
+
+/// The networks to join, by name: aliases and fixed addresses are kept, assigned ones are not.
+pub fn create_endpoints(c: Container) -> std.json.Value {
+    let out = json.empty_object()
+    let mode = json.text(c.host_config(), "NetworkMode")
+    if mode == "host" || mode == "none" || mode.starts_with("container:") { return out }
+    let networks = json.child(json.child(c.info, "NetworkSettings"), "Networks")
+    for name in json.keys(networks) {
+        let old = json.child(networks, name)
+        let end = json.empty_object()
+        for key in ["IPAMConfig", "Links", "DriverOpts", "GwPriority"] {
+            let v = json.child(old, key)
+            if !v.is_null() { end = json.with(end, key, v) }
+        }
+        let aliases: Vec<str> = []
+        for a in json.texts(old, "Aliases") {
+            if a != short_id(c.id) { aliases.push(a.clone()) }
+        }
+        if !aliases.is_empty() { end = json.with(end, "Aliases", json.list_of(aliases)) }
+        let mac = json.text(old, "MacAddress")
+        if !mac.is_empty() && !is_generated_mac(mac, json.text(old, "IPAddress")) {
+            end = json.with(end, "MacAddress", json.str_value(mac))
+        }
+        out = json.with(out, name, end)
+    }
+    out
+}
+
+/// The body of `POST /containers/create`.
+pub fn create_body(c: Container, endpoints: std.json.Value, keep_volumes: bool) -> std.json.Value {
+    let body = json.with(create_config(c), "HostConfig", create_host_config(c, keep_volumes))
+    if json.keys(endpoints).is_empty() { return body }
+    json.with(body, "NetworkingConfig", json.with(json.empty_object(), "EndpointsConfig", endpoints))
+}

@@ -1,0 +1,138 @@
+/// A container as Docker describes it, and the rules read from its labels.
+namespace redwatch
+
+/// Set by the Redwatch image itself.
+pub const SELF_LABEL: str = "redwatch.instance"
+
+pub struct Container {
+    pub id: str
+    /// Without Docker's leading slash.
+    pub name: str
+    /// `docker inspect` output for the container and for the image it runs.
+    pub info: std.json.Value
+    pub image: Option<std.json.Value> = .None
+    /// A newer image is ready.
+    pub stale: bool = false
+    /// It depends on a container that is about to be replaced.
+    pub linked: bool = false
+}
+
+pub fn Container.from_inspect(info: std.json.Value, image: Option<std.json.Value>) -> Container {
+    let raw = json.text(info, "Name")
+    let name = if raw.starts_with("/") { raw[1..].clone() } else { raw.clone() }
+    Container { id: json.text(info, "Id"), name, info: info.clone(), image: image.clone() }
+}
+
+pub fn short_id(id: str) -> str {
+    let bare = id.replace("sha256:", "")
+    if bare.len() > 12 { bare[0..12].clone() } else { bare }
+}
+
+pub fn Container.config(c: Container) -> std.json.Value { json.child(c.info, "Config") }
+pub fn Container.host_config(c: Container) -> std.json.Value { json.child(c.info, "HostConfig") }
+/// The ID of the image the container runs now.
+pub fn Container.image_id(c: Container) -> str { json.text(c.info, "Image") }
+pub fn Container.is_running(c: Container) -> bool { json.flag(json.child(c.info, "State"), "Running") }
+pub fn Container.is_restarting(c: Container) -> bool { json.flag(json.child(c.info, "State"), "Restarting") }
+pub fn Container.auto_removes(c: Container) -> bool { json.flag(c.host_config(), "AutoRemove") }
+pub fn Container.to_restart(c: Container) -> bool { c.stale || c.linked }
+
+pub fn Container.raw_label(c: Container, key: str) -> Option<str> {
+    let labels = json.child(c.config(), "Labels")
+    if labels.get_view(key) is .Some(v) { v.as_str() } else { .None }
+}
+
+/// The Redwatch label ending in `key`.
+pub fn Container.label(c: Container, key: str) -> Option<str> { c.raw_label("redwatch.$key") }
+
+/// The usual spellings of yes and no, in labels and variables.
+pub fn parse_bool(s: str) -> Option<bool> {
+    match s {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => .Some(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => .Some(false),
+        _ => .None,
+    }
+}
+
+pub fn Container.bool_label(c: Container, key: str) -> Option<bool> {
+    if c.label(key) is .Some(raw) { parse_bool(raw) } else { .None }
+}
+
+/// A switch that a label and a command line option both control. The option wins when it is on,
+/// unless `label_wins`.
+pub fn Container.switched(c: Container, key: str, global: bool, label_wins: bool) -> bool {
+    if c.bool_label(key) is .Some(own) { if label_wins { own } else { own || global } } else { global }
+}
+
+pub fn Container.is_self(c: Container) -> bool { c.raw_label(SELF_LABEL) == Option.Some("true") }
+
+/// A container started by `docker compose run`: a task of its own, never to be restarted.
+pub fn Container.is_one_off(c: Container) -> bool {
+    (c.raw_label("com.docker.compose.oneoff") ?? "") == "True"
+}
+
+pub fn Container.scope_name(c: Container) -> str {
+    let s = c.label("scope") ?? ""
+    if s.is_empty() { "none" } else { s }
+}
+
+/// The image name to follow, always with a tag.
+pub fn Container.image_name(c: Container) -> str {
+    with_default_tag(json.text(c.config(), "Image"))
+}
+
+/// A container tied to exact image content has nothing to update to.
+pub fn Container.is_pinned(c: Container) -> bool {
+    let name = c.image_name()
+    name.starts_with("sha256:") || name.contains("@")
+}
+
+priv fn bare_name(s: str) -> str {
+    let t = s.trim()
+    if t.starts_with("/") { t[1..].clone() } else { t }
+}
+
+/// Names of the containers this one needs, without looking up Compose services.
+pub fn Container.links(c: Container) -> Vec<str> {
+    let out: Vec<str> = []
+    let named = c.label("depends-on") ?? ""
+    if !named.is_empty() {
+        for part in named.split(",") {
+            let name = bare_name(part)
+            if !name.is_empty() { out.push(name) }
+        }
+        return out
+    }
+    for link in json.texts(c.host_config(), "Links") {
+        let parts = link.split(":")
+        out.push(bare_name(parts[0]))
+    }
+    let mode = json.text(c.host_config(), "NetworkMode")
+    if mode.starts_with("container:") { out.push(bare_name(mode[10..])) }
+    out
+}
+
+/// Whether `c` needs `other`, by name or by Compose service within one project.
+pub fn Container.depends_on(c: Container, other: Container) -> bool {
+    if c.id == other.id { return false }
+    for name in c.links() {
+        if name == other.name || name == other.id { return true }
+    }
+    let project = c.raw_label("com.docker.compose.project") ?? ""
+    if project.is_empty() || project != (other.raw_label("com.docker.compose.project") ?? "") { return false }
+    let service = other.raw_label("com.docker.compose.service") ?? ""
+    if service.is_empty() { return false }
+    // `db:service_healthy:false,cache:service_started:true`
+    for part in (c.raw_label("com.docker.compose.depends_on") ?? "").split(",") {
+        let fields = part.split(":")
+        if fields[0].trim() == service { return true }
+    }
+    false
+}
+
+/// Whether an update can put this container back together.
+pub fn Container.verify(c: Container) -> Option<str> {
+    if c.image.is_none() { return .Some("Docker no longer has the image it runs, so its own settings cannot be told apart; recreate it once by hand") }
+    if !c.config().is_object() || !c.host_config().is_object() { return .Some("its configuration could not be read") }
+    .None
+}

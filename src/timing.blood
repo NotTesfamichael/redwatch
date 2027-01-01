@@ -1,0 +1,124 @@
+/// When to run: `@every 1h30m`, a cron expression with or without seconds, or a preset.
+namespace redwatch
+
+const NS: i64 = 1_000_000_000
+
+pub enum Timing {
+    Every { seconds: i64 },
+    /// A five-field cron expression and the seconds of the minute it fires on, in order.
+    Cron { cron: schedule.CronSchedule, seconds: Vec<u8> },
+}
+
+pub struct BadTiming { pub text: str, pub why: str }
+
+/// Go-style durations: `300ms`, `10s`, `1h30m`, plus `d` for days. A bare number is seconds.
+pub fn parse_duration_ms(text: str) -> u64 fails { std.Malformed } {
+    let s = text.trim()
+    if s.is_empty() { fail std.Malformed { at: 0 } }
+    let plain: Option<u64> = try std.num.parse_u64(s)
+    if plain is .Some(n) { return scaled(n, 1000)? }
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let start = i
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        let n = std.num.parse_u64(s[start..i]) catch { _ => fail std.Malformed { at: start } }
+        let unit_at = i
+        while i < s.len() && !(s.byte(i) >= '0' && s.byte(i) <= '9') { i += 1 }
+        let unit: u64 = match s[unit_at..i].clone() {
+            "ms" => 1,
+            "s" => 1000,
+            "m" => 60_000,
+            "h" => 3_600_000,
+            "d" => 86_400_000,
+            _ => fail std.Malformed { at: unit_at },
+        }
+        total = total.checked_add(scaled(n, unit)?) catch { _ => fail std.Malformed { at: start } }
+    }
+    total
+}
+
+priv fn scaled(n: u64, by: u64) -> u64 fails { std.Malformed } {
+    n.checked_mul(by) catch { _ => fail std.Malformed { at: 0 } }
+}
+
+/// The seconds field: `*`, `*/15`, `30`, `0,30` or `10-20/5`.
+priv fn parse_seconds(field: str) -> Vec<u8> fails { std.Malformed } {
+    let on: Vec<bool> = Vec.filled(60, false)
+    for item in field.split(",") {
+        let parts = item.split("/")
+        if parts.len() > 2 { fail std.Malformed { at: 0 } }
+        let step: u64 = if parts.len() == 2 { std.num.parse_u64(parts[1]) catch { _ => fail std.Malformed { at: 0 } } } else { 1 }
+        if step == 0 { fail std.Malformed { at: 0 } }
+        let lo: u64 = 0
+        let hi: u64 = 59
+        if parts[0] != "*" && parts[0] != "?" {
+            let ends = parts[0].split("-")
+            if ends.len() > 2 { fail std.Malformed { at: 0 } }
+            lo = std.num.parse_u64(ends[0]) catch { _ => fail std.Malformed { at: 0 } }
+            hi = if ends.len() == 2 { std.num.parse_u64(ends[1]) catch { _ => fail std.Malformed { at: 0 } } }
+                else if parts.len() == 2 { 59 }
+                else { lo }
+        }
+        if lo > hi || hi > 59 { fail std.Malformed { at: 0 } }
+        let s = lo
+        while s <= hi {
+            on[s] = true
+            s += step
+        }
+    }
+    let out: Vec<u8> = []
+    for s in 0..60u64 {
+        if on[s] { out.push(s.to_u8()) }
+    }
+    out
+}
+
+pub fn Timing.parse(text: str) -> Timing fails { BadTiming } {
+    let s = text.trim()
+    if s.starts_with("@every ") {
+        let ms = parse_duration_ms(s[7..]) catch { _ => fail BadTiming { text: s, why: "the interval is not a duration such as 1h30m" } }
+        if ms < 1000 { fail BadTiming { text: s, why: "the interval must be at least one second" } }
+        return .Every { seconds: (ms / 1000).to_i64() }
+    }
+    let fields: Vec<str> = []
+    for f in s.split(" ") {
+        if !f.trim().is_empty() { fields.push(f.trim()) }
+    }
+    let seconds: Vec<u8> = [0]
+    let rest = s.clone()
+    if fields.len() == 6 {
+        seconds = parse_seconds(fields[0]) catch { _ => fail BadTiming { text: s, why: "the seconds field is not valid" } }
+        rest = std.text.join(fields.slice(1, 6), " ").replace("?", "*")
+    }
+    let cron = schedule.CronSchedule.parse(rest) catch { e => fail BadTiming { text: s, why: "${e.field}: ${e.kind}" } }
+    .Cron { cron, seconds }
+}
+
+/// The first run after `now_ns`. `offset` is the local time zone's distance from UTC in seconds.
+pub fn Timing.next(t: Timing, now_ns: i64, offset: i64) -> Option<i64> {
+    match t {
+        .Every { seconds } => .Some(now_ns + seconds * NS),
+        .Cron { cron, seconds } => {
+            // Later seconds of the current minute count when that minute matches.
+            let minute = now_ns - now_ns % (60 * NS)
+            if cron.matches_at_offset(minute, offset) {
+                for s in seconds {
+                    let at = minute + s.to_i64() * NS
+                    if at > now_ns { return .Some(at) }
+                }
+            }
+            if cron.next_after_at_offset(now_ns, offset) is .Some(at) { .Some(at + seconds[0].to_i64() * NS) } else { .None }
+        }
+    }
+}
+
+/// `90` gives `1 minute, 30 seconds`.
+pub fn human_duration(total: u64) -> str {
+    let parts: Vec<str> = []
+    let add = [(total / 3600, "hour"), (total / 60 % 60, "minute"), (total % 60, "second")]
+    for (n, unit) in add {
+        if n == 1 { parts.push("1 $unit") } else if n > 1 { parts.push("$n ${unit}s") }
+    }
+    if parts.is_empty() { "0 seconds" } else { std.text.join(parts, ", ") }
+}

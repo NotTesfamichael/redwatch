@@ -1,0 +1,259 @@
+/// An engine in memory: containers, images and a log of what was asked. Calls named in `broken`,
+/// such as `start web`, fail once.
+namespace redwatch
+
+pub struct World {
+    pub containers: Vec<std.json.Value> = []
+    /// Image name to `docker image inspect` output.
+    pub images: std.json.Value = .Null
+    /// What a pull changes an image into.
+    pub remote: std.json.Value = .Null
+    pub calls: Vec<str> = []
+    pub broken: Vec<str> = []
+    pub exit_codes: std.json.Value = .Null
+    pub made: u64 = 0
+    pub many_networks: bool = true
+    /// Acts like the containerd image store: an image without a name is gone.
+    pub forgets: bool = false
+    /// Images whose containers end with this exit code soon after they start.
+    pub ends: Vec<(str, i64)> = []
+}
+
+
+priv fn j(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn image_json(id: str) -> std.json.Value {
+    j(r#"{"Id":"sha256:NAME","RepoDigests":["x@sha256:d-NAME"],"Created":"2026-01-01T00:00:00Z","Config":{}}"#.replace("NAME", id))
+}
+
+/// One running container per `(name, image, label JSON, host config JSON)`; every image starts at
+/// content `old`, and `new_for` names the images whose registry moved on to `new`.
+pub fn world(specs: Vec<(str, str, str, str)>, new_for: Vec<str>) -> World {
+    let w = World {}
+    w.images = json.empty_object()
+    w.remote = json.empty_object()
+    w.exit_codes = json.empty_object()
+    for (name, image, labels, host) in specs {
+        let info = json.with(json.empty_object(), "Id", json.str_value("id-$name"))
+        info = json.with(info, "Name", json.str_value("/$name"))
+        info = json.with(info, "Image", json.str_value("sha256:old-$image"))
+        info = json.with(info, "State", j(r#"{"Status":"running","Running":true}"#))
+        info = json.with(info, "Config", json.with(json.with(json.empty_object(), "Image", json.str_value(image)), "Labels", j(labels)))
+        info = json.with(info, "HostConfig", j(host))
+        w.containers.push(info)
+        let full = with_default_tag(image)
+        w.images = json.with(w.images, full, image_json("old-$image"))
+        if new_for.contains(image) { w.remote = json.with(w.remote, full, image_json("new-$image")) }
+    }
+    w
+}
+
+priv fn position(w: World, key: str) -> Option<u64> {
+    for i in 0..w.containers.len() {
+        if json.text(w.containers[i], "Id") == key || json.text(w.containers[i], "Name") == "/$key" { return .Some(i) }
+    }
+    .None
+}
+
+/// Records the call and fails it when the test asked for that.
+priv fn act(mut w: World, verb: str, key: str) -> u64 fails { DockerError } {
+    let at = position(w, key)
+    if at is .Some(i) {
+        let name = json.text(w.containers[i], "Name")
+        let line = "$verb ${name[1..]}"
+        w.calls.push(line.clone())
+        if w.broken.contains(line) {
+            let rest: Vec<str> = []
+            for b in w.broken {
+                if b != line { rest.push(b.clone()) }
+            }
+            w.broken = rest
+            fail DockerError { status: 500, message: "broken: $line" }
+        }
+        return i
+    }
+    fail DockerError { status: 404, message: "no such container: $key" }
+}
+
+priv fn set_state(mut w: World, i: u64, status: str) {
+    let state = json.with(json.with(json.empty_object(), "Status", json.str_value(status)), "Running", .Bool { value: status == "running" })
+    w.containers[i] = json.with(w.containers[i], "State", state)
+}
+
+priv fn drop_at(mut w: World, at: u64) {
+    let rest: Vec<std.json.Value> = []
+    for i in 0..w.containers.len() {
+        if i != at { rest.push(w.containers[i].clone()) }
+    }
+    w.containers = rest
+}
+
+priv fn open_store(move w: World) -> std.sync.Shared<std.sync.Mutex<World>> { std.sync.Shared.new_mutex<World>(move w) }
+
+priv fn fake_tag(mut w: World, id: str, name: str) fails { DockerError } {
+    let image = fake_inspect_image(mut w, id)?
+    w.images = json.with(w.images, name, image)
+}
+
+pub service FakeCtrl { fn world() -> World; }
+
+priv fn fake_inspect(mut w: World, id: str) -> std.json.Value fails { DockerError } {
+    if position(w, id) is .Some(i) { return w.containers[i].clone() }
+    fail DockerError { status: 404, message: "no such container: $id" }
+}
+
+priv fn fake_inspect_image(mut w: World, name: str) -> std.json.Value fails { DockerError } {
+    for key in json.keys(w.images) {
+        let image = json.child(w.images, key)
+        if key == name || json.text(image, "Id") == name { return image }
+    }
+    fail DockerError { status: 404, message: "no such image: $name" }
+}
+
+priv fn fake_pull(mut w: World, image: str, auth: str) fails { DockerError } {
+    w.calls.push("pull $image")
+    if w.broken.contains("pull $image") { fail DockerError { status: 404, message: "pull access denied" } }
+    let newer = json.child(w.remote, image)
+    if !newer.is_object() { return }
+    // The image in use stays, without its name.
+    let old = json.child(w.images, image)
+    if !w.forgets { w.images = json.with(w.images, json.text(old, "Id"), old) }
+    w.images = json.with(w.images, image, newer)
+}
+
+priv fn fake_create(mut w: World, name: str, body: std.json.Value) -> str fails { DockerError } {
+    w.calls.push("create $name")
+    if w.broken.contains("create $name") { fail DockerError { status: 400, message: "broken: create $name" } }
+    if position(w, name).is_some() { fail DockerError { status: 409, message: "the name $name is taken" } }
+    w.made += 1
+    let id = "made-${w.made}"
+    let info = json.with(json.empty_object(), "Id", json.str_value(id))
+    info = json.with(info, "Name", json.str_value("/$name"))
+    info = json.with(info, "Image", json.str_value(json.text(json.child(w.images, json.text(body, "Image")), "Id")))
+    info = json.with(info, "Config", json.without(body, "HostConfig"))
+    info = json.with(info, "HostConfig", json.child(body, "HostConfig"))
+    w.containers.push(info)
+    let last = w.containers.len() - 1
+    set_state(mut w, last, "created")
+    id
+}
+
+priv fn fake_connect(mut w: World, network: str, id: str, endpoint: std.json.Value) fails { DockerError } {
+    let _ = act(mut w, "connect-$network", id)?
+}
+
+priv fn fake_start(mut w: World, id: str) fails { DockerError } {
+    let i = act(mut w, "start", id)?
+    set_state(mut w, i, "running")
+    for (image, code) in w.ends {
+        if json.text(w.containers[i], "Image") != image { continue }
+        set_state(mut w, i, "exited")
+        let state = json.with(json.child(w.containers[i], "State"), "ExitCode", std.json.Value.parse("$code") ?? .Null)
+        w.containers[i] = json.with(w.containers[i], "State", state)
+    }
+}
+
+priv fn fake_stop(mut w: World, id: str, signal: str, timeout_s: u64) fails { DockerError } {
+    let i = act(mut w, "stop", id)?
+    if json.flag(json.child(w.containers[i], "HostConfig"), "AutoRemove") { drop_at(mut w, i) } else { set_state(mut w, i, "exited") }
+}
+
+priv fn fake_rename(mut w: World, id: str, name: str) fails { DockerError } {
+    let i = act(mut w, "rename", id)?
+    w.containers[i] = json.with(w.containers[i], "Name", json.str_value("/$name"))
+}
+
+priv fn fake_remove(mut w: World, id: str, volumes: bool) fails { DockerError } {
+    let i = act(mut w, "remove", id)?
+    drop_at(mut w, i)
+}
+
+priv fn fake_remove_image(mut w: World, id: str) {
+    w.calls.push("remove-image $id")
+    w.images = json.without(w.images, id)
+}
+
+priv fn fake_exec(mut w: World, id: str, command: str, timeout_min: u64) -> ExecResult fails { DockerError } {
+    let _ = act(mut w, "exec", id)?
+    w.calls.push("ran $command")
+    let code: i64 = if w.exit_codes.get_view(command) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    ExecResult { exit_code: code, output: "" }
+}
+
+pub layer FakeDocker(move start: World): Docker, FakeCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<World>> = open_store(move start)
+
+    fn world() -> World { store.with_mutex({ mut w => w.clone() }) }
+    fn list(statuses: Vec<str>) -> Vec<str> fails { DockerError } {
+        store.with_mutex({ mut w =>
+            let ids: Vec<str> = []
+            for c in w.containers {
+                if statuses.is_empty() || statuses.contains(status_of(c)) { ids.push(json.text(c, "Id")) }
+            }
+            ids
+        })
+    }
+    fn inspect(id: str) -> std.json.Value fails { DockerError } {
+        let done: Result<std.json.Value, DockerError> = store.with_mutex({ mut w => try fake_inspect(mut w, id) })
+        done?
+    }
+    fn inspect_image(name: str) -> std.json.Value fails { DockerError } {
+        let done: Result<std.json.Value, DockerError> = store.with_mutex({ mut w => try fake_inspect_image(mut w, name) })
+        done?
+    }
+    fn pull(image: str, auth: str) fails { DockerError } {
+        let done: Result<(), DockerError> = store.with_mutex({ mut w => try fake_pull(mut w, image, auth) })
+        done?
+    }
+    fn create(name: str, body: std.json.Value) -> str fails { DockerError } {
+        let done: Result<str, DockerError> = store.with_mutex({ mut w => try fake_create(mut w, name, body) })
+        done?
+    }
+    fn connect(network: str, id: str, endpoint: std.json.Value) fails { DockerError } {
+        let done: Result<(), DockerError> = store.with_mutex({ mut w => try fake_connect(mut w, network, id, endpoint) })
+        done?
+    }
+    fn start(id: str) fails { DockerError } {
+        let done: Result<(), DockerError> = store.with_mutex({ mut w => try fake_start(mut w, id) })
+        done?
+    }
+    fn stop(id: str, signal: str, timeout_s: u64) fails { DockerError } {
+        let done: Result<(), DockerError> = store.with_mutex({ mut w => try fake_stop(mut w, id, signal, timeout_s) })
+        done?
+    }
+    fn rename(id: str, name: str) fails { DockerError } {
+        let done: Result<(), DockerError> = store.with_mutex({ mut w => try fake_rename(mut w, id, name) })
+        done?
+    }
+    fn remove(id: str, volumes: bool) fails { DockerError } {
+        let done: Result<(), DockerError> = store.with_mutex({ mut w => try fake_remove(mut w, id, volumes) })
+        done?
+    }
+    fn remove_image(id: str) fails { DockerError } {
+        store.with_mutex({ mut w => fake_remove_image(mut w, id) })
+    }
+    fn exec(id: str, command: str, timeout_min: u64) -> ExecResult fails { DockerError } {
+        let done: Result<ExecResult, DockerError> = store.with_mutex({ mut w => try fake_exec(mut w, id, command, timeout_min) })
+        done?
+    }
+    fn tag(id: str, repo: str, tag: str) fails { DockerError } {
+        let done: Result<(), DockerError> = store.with_mutex({ mut w => try fake_tag(mut w, id, "$repo:$tag") })
+        done?
+    }
+    fn keeps_unnamed() -> bool { store.with_mutex({ mut w => !w.forgets }) }
+    fn joins_many() -> bool { store.with_mutex({ mut w => w.many_networks }) }
+}
+
+/// A registry that never answers, so every check falls back to a pull.
+pub layer SilentRegistry: Registry {
+    fn digest(image: Reference, login: Login) -> str fails { RegistryError } { fail RegistryError { message: "silent" } }
+}
+
+/// A registry where every tag still has the digest of the old image.
+pub layer UnchangedRegistry: Registry {
+    fn digest(image: Reference, login: Login) -> str fails { RegistryError } { "sha256:d-old-web" }
+}
+
+pub layer OneLogin(l: Login): Keychain {
+    fn login(image: Reference) -> Login { l.clone() }
+}

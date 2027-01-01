@@ -1,0 +1,57 @@
+namespace redwatch
+
+priv fn args(line: Vec<str>) -> Args fails { cli.Usage } {
+    provide { std.sys.Env.Empty } { cli.parse_versioned<Args>("redwatch", VERSION, line)? }
+}
+
+test "defaults are safe" {
+    let a = args([])?
+    assert a.host == "unix:///var/run/docker.sock" && a.http_api_port == 8080
+    let o = a.options()?
+    assert o.stop_timeout_s == 10 && o.cooldown_ms == 0 && !o.cleanup
+    assert a.timing()? is .Every { seconds } && seconds == 86400
+    a.validate()?
+}
+
+test "command lines are understood" {
+    let a = args(["--cleanup", "-s", "0 0 4 * * *", "--stop-timeout", "30s", "-x", "a,b", "web", "db"])?
+    assert a.names == ["web", "db"] && a.filter().disabled == ["a", "b"] && a.options()?.stop_timeout_s == 30
+    assert a.timing()? is .Cron { .. }
+    assert args(["--interval", "30"])?.timing()? is .Every { seconds } && seconds == 30
+    assert args(["--porcelain", "v1"])?.single_run() && args(["-R"])?.single_run()
+}
+
+test "settings that cannot work are refused with a reason" {
+    for line in ["--http-api-update", "--porcelain v9", "--notifications pigeon", "web["] {
+        assert (try args(words([line.clone()], false))?.validate()) is .Err(_)
+    }
+    assert (try args(["-i", "5", "-s", "@daily"])?.timing()) is .Err(_)
+    assert (try args(["--rolling-restart", "--monitor-only"])?.options()) is .Err(_)
+}
+
+test "variables are read, and empty ones are not set" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("REDWATCH_CLEANUP", "1")
+        std.sys.Env.TestControl.set("REDWATCH_POLL_INTERVAL", "1")
+        std.sys.Env.TestControl.set("REDWATCH_SCOPE", "new")
+        std.sys.Env.TestControl.set("REDWATCH_SCHEDULE", "")
+        provide { TidyEnv } {
+            let a = cli.try_parse_env_as<Args>("redwatch", VERSION)?
+            assert a.cleanup && a.interval == "1" && a.scope == "new" && a.schedule.is_empty()
+        }
+    }
+}
+
+test "the older email and teams options become targets" {
+    provide { std.sys.Fs.Empty } {
+        let line = "-n email,msteams --notification-msteams-hook https://x.example/h?sig=1 --notification-email-server mail --notification-email-from a@x --notification-email-to b@x,c@x --notification-email-server-port 587"
+        let got = args(words([line], false))?.targets()?
+        assert args(words(["-n slack --notification-slack-hook-url https://s/x --notification-slack-channel #ops"], false))?.targets()?[0].posts("", "t", .Text)[0].body == r##"{"text":"t","channel":"#ops"}"##
+        assert got.len() == 2 && got[0] == Target.Teams { url: "https://x.example/h?sig=1" }
+        assert got[1] is .Mail { to } && to.port == 587 && to.to.len() == 2 && to.security == .Auto
+        assert (try args(["-n", "email"])?.targets()) is .Err(_)
+        assert args(["--notification-template", "{{.}}"])?.template()?.is_some() && args([])?.template()?.is_none()
+        assert (try args(["--notification-template", "{{"])?.template()) is .Err(_)
+        assert (try args(["--tlsverify"])?.tls_files()) is .Err(_)
+    }
+}

@@ -1,0 +1,607 @@
+/// Notification templates in the language of Go's `text/template`: text with `{{actions}}`
+/// over a session's data. `define`, `block`, `break` and calls to methods with arguments
+/// are not there, and a template that uses them is refused when Redwatch starts.
+namespace redwatch
+
+pub struct TemplateError { pub message: str }
+
+priv fn wrong(message: str) -> TemplateError { TemplateError { message: message.clone() } }
+
+/// A parsed template.
+pub struct Template { priv nodes: Vec<Node> }
+
+priv enum Node {
+    Text { text: str },
+    /// `name` is set by `{{$x := ...}}` and `{{$x = ...}}`, which print nothing.
+    Print { name: str, fresh: bool, pipe: Pipe },
+    If { name: str, pipe: Pipe, then: Vec<Node>, other: Vec<Node> },
+    With { name: str, pipe: Pipe, then: Vec<Node>, other: Vec<Node> },
+    Range { key: str, item: str, pipe: Pipe, then: Vec<Node>, other: Vec<Node> },
+}
+
+/// Commands joined by `|`; each passes its value on as the next one's last argument.
+priv struct Pipe { priv commands: Vec<Vec<Operand>> }
+
+priv struct Operand { priv base: Base, priv path: Vec<str> }
+
+priv enum Base {
+    Dot,
+    Var { name: str },
+    Value { value: std.json.Value },
+    Call { name: str },
+    Nested { pipe: Pipe },
+}
+
+const FUNCTIONS: [str; 21] = [
+    "and", "or", "not", "eq", "ne", "lt", "le", "gt", "ge", "len", "index", "print", "printf", "println",
+    "html", "urlquery", "ToUpper", "ToLower", "ToJSON", "Title", "slice",
+]
+
+// Reading
+
+priv enum Piece { Text { text: str }, Action { text: str } }
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+priv fn trim_end(s: str) -> str {
+    let n = s.len()
+    while n > 0 && is_space(s.byte(n - 1)) { n -= 1 }
+    s[0..n].clone()
+}
+
+priv fn trim_start(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && is_space(s.byte(i)) { i += 1 }
+    s[i..].clone()
+}
+
+/// Splits text from actions, and applies `{{-` and `-}}`.
+priv fn pieces(src: str) -> Vec<Piece> fails { TemplateError } {
+    let out: Vec<Piece> = []
+    let rest = src.clone()
+    let trim_next = false
+    loop {
+        let open: Option<u64> = try rest.find("{{")
+        let text = if open is .Some(i) { rest[0..i].clone() } else { rest.clone() }
+        if trim_next { text = trim_start(text) }
+        if open is .Some(i) {
+            let body = rest[i + 2..].clone()
+            if body.len() > 1 && body.byte(0) == '-' && is_space(body.byte(1)) {
+                text = trim_end(text)
+                body = body[1..].clone()
+            }
+            if !text.is_empty() { out.push(.Text { text }) }
+            let end = action_end(body)?
+            let inner = body[0..end].clone()
+            rest = body[end + 2..].clone()
+            let n = inner.len()
+            trim_next = n > 1 && inner.byte(n - 1) == '-' && is_space(inner.byte(n - 2))
+            if trim_next { inner = inner[0..n - 1].clone() }
+            inner = inner.trim()
+            if !inner.starts_with("/*") { out.push(.Action { text: inner }) }
+        } else {
+            if !text.is_empty() { out.push(.Text { text }) }
+            return out
+        }
+    }
+}
+
+/// Where `}}` closes the action, looking past quoted text and comments.
+priv fn action_end(s: str) -> u64 fails { TemplateError } {
+    let i: u64 = 0
+    if trim_start(s).starts_with("/*") {
+        let close: Option<u64> = try s.find("*/")
+        if close is .Some(c) { i = c } else { fail wrong("a comment is not closed") }
+    }
+    let quote = 0u8
+    while i < s.len() {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == '\\' && quote != '`' { i += 1 } else if b == quote { quote = 0u8 }
+        } else if b == '"' || b == '`' { quote = b }
+        else if b == '}' && i + 1 < s.len() && s.byte(i + 1) == '}' { return i }
+        i += 1
+    }
+    fail wrong("an action is not closed with }}")
+}
+
+@derive(Eq)
+priv enum Token {
+    /// `joined` means nothing stood between this word and a `)` before it.
+    Word { text: str, joined: bool },
+    Quoted { text: str },
+    Open, Close, Bar, Comma, Declare, Assign,
+}
+
+priv fn unescaped(s: str) -> str {
+    let quoted: std.json.Value = std.json.Value.parse("\"$s\"") ?? .Null
+    quoted.as_str() ?? s.clone()
+}
+
+priv fn tokens(s: str) -> Vec<Token> fails { TemplateError } {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if is_space(b) {
+            i += 1
+            continue
+        }
+        if b == '"' || b == '`' {
+            let from = i + 1
+            i = from
+            while i < s.len() && s.byte(i) != b {
+                if b == '"' && s.byte(i) == '\\' { i += 1 }
+                i += 1
+            }
+            if i >= s.len() { fail wrong("a quoted text is not closed in {{$s}}") }
+            let inside = s[from..i].clone()
+            out.push(.Quoted { text: if b == '`' { inside } else { unescaped(inside) } })
+            i += 1
+            continue
+        }
+        i += 1
+        match b {
+            '(' => out.push(.Open),
+            ')' => out.push(.Close),
+            '|' => out.push(.Bar),
+            ',' => out.push(.Comma),
+            '=' => out.push(.Assign),
+            ':' => {
+                if i >= s.len() || s.byte(i) != '=' { fail wrong("unexpected : in {{$s}}") }
+                i += 1
+                out.push(.Declare)
+            },
+            _ => {
+                let from = i - 1
+                while i < s.len() && !is_space(s.byte(i)) && !"()|,=:\"`".contains(s[i..i + 1]) { i += 1 }
+                let joined = from > 0 && s.byte(from - 1) == ')'
+                out.push(.Word { text: s[from..i].clone(), joined })
+            },
+        }
+    }
+    out
+}
+
+/// `.A.B` gives `A` and `B`.
+priv fn path_of(word: str) -> Vec<str> fails { TemplateError } {
+    let out: Vec<str> = []
+    let first = true
+    for part in word.split(".") {
+        if !first { out.push(part.clone()) }
+        first = false
+    }
+    if out.any({ p => p.is_empty() }) { fail wrong("$word is not a field") }
+    out
+}
+
+priv fn operand(ts: Vec<Token>, mut at: u64) -> Operand fails { TemplateError } {
+    let token = ts[at].clone()
+    at += 1
+    match token {
+        .Quoted { text } => return Operand { base: .Value { value: .Str { value: text } }, path: [] },
+        .Open => {
+            let pipe = pipeline(ts, mut at)?
+            if at >= ts.len() || ts[at] != Token.Close { fail wrong("a ( is not closed") }
+            at += 1
+            let path: Vec<str> = []
+            if at < ts.len() {
+                if ts[at] is .Word { text, joined } {
+                    if joined && text.starts_with(".") {
+                        path = path_of(text)?
+                        at += 1
+                    }
+                }
+            }
+            return Operand { base: .Nested { pipe }, path }
+        },
+        .Word { text, .. } => {
+            if text == "." { return Operand { base: .Dot, path: [] } }
+            if text.starts_with(".") { return Operand { base: .Dot, path: path_of(text)? } }
+            if text.starts_with("$$") {
+                let dot: Option<u64> = try text.find(".")
+                if dot is .Some(d) {
+                    let rest = text[d..].clone()
+                    return Operand { base: .Var { name: text[0..d].clone() }, path: path_of(rest)? }
+                }
+                return Operand { base: .Var { name: text }, path: [] }
+            }
+            if text == "nil" { return Operand { base: .Value { value: .Null }, path: [] } }
+            let plain: Option<std.json.Value> = try std.json.Value.parse(text)
+            if plain is .Some(value) { return Operand { base: .Value { value }, path: [] } }
+            for f in FUNCTIONS {
+                if f == text { return Operand { base: .Call { name: text }, path: [] } }
+            }
+            fail wrong("there is no function $text")
+        },
+        _ => fail wrong("a value is missing"),
+    }
+}
+
+priv fn pipeline(ts: Vec<Token>, mut at: u64) -> Pipe fails { TemplateError } {
+    let commands: Vec<Vec<Operand>> = []
+    loop {
+        let command: Vec<Operand> = []
+        while at < ts.len() && ts[at] != Token.Bar && ts[at] != Token.Close { command.push(operand(ts, mut at)?) }
+        if command.is_empty() { fail wrong("a value is missing") }
+        commands.push(command)
+        if at < ts.len() && ts[at] == Token.Bar { at += 1 } else { return Pipe { commands } }
+    }
+}
+
+/// Reads `$x :=` or `$k, $v :=` when present: the names, and whether they are new.
+priv fn names_before(ts: Vec<Token>, mut at: u64) -> (Vec<str>, bool) {
+    let names: Vec<str> = []
+    let i = at
+    while i < ts.len() {
+        if ts[i] is .Word { text, .. } {
+            if !text.starts_with("$$") { break }
+            names.push(text.clone())
+            i += 1
+        } else { break }
+        if i >= ts.len() { break }
+        if ts[i] == Token.Declare || ts[i] == Token.Assign {
+            let fresh = ts[i] == Token.Declare
+            at = i + 1
+            return (names, fresh)
+        }
+        if ts[i] != Token.Comma { break }
+        i += 1
+    }
+    ([], false)
+}
+
+priv fn whole(text: str) -> (Vec<str>, bool, Pipe) fails { TemplateError } {
+    let ts = tokens(text)?
+    let at: u64 = 0
+    let (names, fresh) = names_before(ts, mut at)
+    let pipe = pipeline(ts, mut at)?
+    if at != ts.len() { fail wrong("unexpected text in {{$text}}") }
+    (names, fresh, pipe)
+}
+
+priv fn keyword(text: str) -> (str, str) {
+    for k in ["if", "with", "range", "else", "end"] {
+        if text == k { return (k.clone(), "") }
+        if text.starts_with(k) && is_space(text.byte(k.len())) { return (k.clone(), text[k.len()..].trim()) }
+    }
+    ("", text.clone())
+}
+
+/// Reads up to the `end` or `else` that closes this level, and answers that action.
+priv fn block(ps: Vec<Piece>, mut at: u64) -> (Vec<Node>, str) fails { TemplateError } {
+    let out: Vec<Node> = []
+    while at < ps.len() {
+        let piece = ps[at].clone()
+        at += 1
+        match piece {
+            .Text { text } => out.push(.Text { text }),
+            .Action { text } => {
+                let (word, rest) = keyword(text)
+                match word {
+                    "end" | "else" => return (out, text),
+                    "" => {
+                        let (names, fresh, pipe) = whole(rest)?
+                        if names.len() > 1 { fail wrong("only range takes two variables") }
+                        out.push(.Print { name: if names.is_empty() { "" } else { names[0].clone() }, fresh, pipe })
+                    },
+                    _ => out.push(branch(ps, mut at, word, rest)?),
+                }
+            },
+        }
+    }
+    (out, "")
+}
+
+priv fn branch(ps: Vec<Piece>, mut at: u64, word: str, rest: str) -> Node fails { TemplateError } {
+    let (names, _, pipe) = whole(rest)?
+    let (then, closer) = block(ps, mut at)?
+    let other: Vec<Node> = []
+    if closer.starts_with("else") {
+        let (next, condition) = keyword(closer[4..].trim())
+        if next == "if" || next == "with" { other.push(branch(ps, mut at, next, condition)?) }
+        else {
+            let (nodes, last) = block(ps, mut at)?
+            if last != "end" { fail wrong("{{$word}} is not closed with {{end}}") }
+            other = nodes
+        }
+    } else if closer != "end" { fail wrong("{{$word}} is not closed with {{end}}") }
+    let first = if names.is_empty() { "" } else { names[0].clone() }
+    match word {
+        "if" => .If { name: first, pipe, then, other },
+        "with" => .With { name: first, pipe, then, other },
+        _ => if names.len() == 2 { .Range { key: first, item: names[1].clone(), pipe, then, other } }
+            else { .Range { key: "", item: first, pipe, then, other } },
+    }
+}
+
+pub fn Template.parse(src: str) -> Template fails { TemplateError } {
+    let ps = pieces(src)?
+    let at: u64 = 0
+    let (nodes, closer) = block(ps, mut at)?
+    if !closer.is_empty() { fail wrong("unexpected {{$closer}}") }
+    Template { nodes }
+}
+
+// Running
+
+priv struct Scope { priv vars: Vec<(str, std.json.Value)> }
+
+priv fn truth(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { .. } => v.encode() != "0",
+        .Str { value } => !value.is_empty(),
+        .List { .. } => v.len() > 0,
+        .Object { .. } => !json.keys(v).is_empty(),
+    }
+}
+
+priv fn shown(v: std.json.Value) -> str {
+    match v {
+        .Null => "<no value>",
+        .Str { value } => value.clone(),
+        .List { .. } => {
+            let parts: Vec<str> = []
+            for i in 0..v.len() { parts.push(shown(v.at(i) ?? .Null)) }
+            "[${std.text.join(parts, " ")}]"
+        },
+        _ => v.encode(),
+    }
+}
+
+priv fn number_of(v: std.json.Value) -> i64 fails { TemplateError } {
+    if v.as_i64() is .Some(n) { n } else { fail wrong("${shown(v)} is not a whole number") }
+}
+
+priv fn int(n: i64) -> std.json.Value { std.json.Value.parse("$n") ?? .Null }
+priv fn yes(b: bool) -> std.json.Value { .Bool { value: b } }
+priv fn textual(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn field(v: std.json.Value, name: str) -> std.json.Value fails { TemplateError } {
+    match v {
+        .Object { .. } => {
+            if v.get_view(name) is .Some(found) { return found.to_owned() }
+            // An empty object stands for a map, where a missing key is no mistake.
+            if json.keys(v).is_empty() { .Null } else { fail wrong("there is no field $name") }
+        },
+        // Image and container IDs are text here, and carry one method.
+        .Str { value } => if name == "ShortID" { textual(short_id(value)) } else { fail wrong("text has no field $name") },
+        .Null => .Null,
+        _ => fail wrong("there is no field $name"),
+    }
+}
+
+priv fn Scope.find(s: Scope, name: str) -> std.json.Value fails { TemplateError } {
+    let i = s.vars.len()
+    while i > 0 {
+        i -= 1
+        if s.vars[i].0 == name { return s.vars[i].1.clone() }
+    }
+    fail wrong("the variable $name is not set")
+}
+
+priv fn value_of(o: Operand, dot: std.json.Value, s: Scope) -> std.json.Value fails { TemplateError } {
+    let v: std.json.Value = match o.base {
+        .Dot => dot.clone(),
+        .Var { name } => s.find(name)?,
+        .Value { value } => value.clone(),
+        .Call { name } => apply(name, [], dot, s, .None)?,
+        .Nested { pipe } => run(pipe, dot, s)?,
+    }
+    for name in o.path { v = field(v, name)? }
+    v
+}
+
+priv fn run(p: Pipe, dot: std.json.Value, s: Scope) -> std.json.Value fails { TemplateError } {
+    let carried: Option<std.json.Value> = .None
+    for command in p.commands {
+        let result: std.json.Value = match command[0].base {
+            .Call { name } => apply(name, command.slice(1, command.len()), dot, s, carried)?,
+            _ => {
+                if command.len() > 1 || carried.is_some() { fail wrong("a value that is not a function was given arguments") }
+                value_of(command[0], dot, s)?
+            },
+        }
+        carried = .Some(result)
+    }
+    carried ?? .Null
+}
+
+priv fn apply(name: str, given: Vec<Operand>, dot: std.json.Value, s: Scope, carried: Option<std.json.Value>) -> std.json.Value fails { TemplateError } {
+    let args: Vec<std.json.Value> = []
+    for o in given {
+        let v = value_of(o, dot, s)?
+        // These two stop at the first argument that decides.
+        if (name == "and" && !truth(v)) || (name == "or" && truth(v)) { return v }
+        args.push(v)
+    }
+    if carried is .Some(v) { args.push(v.clone()) }
+    let n = args.len()
+    let least: u64 = match name { "print" | "println" => 0, "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "slice" => 2, _ => 1 }
+    if n < least { fail wrong("$name needs more arguments") }
+    match name {
+        "and" | "or" => args[n - 1].clone(),
+        "not" => yes(!truth(args[0])),
+        "eq" => {
+            let same = false
+            for i in 1..n {
+                if args[i].encode() == args[0].encode() { same = true }
+            }
+            yes(same)
+        },
+        "ne" => yes(args[0].encode() != args[1].encode()),
+        "lt" | "le" | "gt" | "ge" => {
+            let order: std.Ordering = if args[0].as_str() is .Some(a) { a.cmp(args[1].as_str() ?? "") } else { number_of(args[0])?.cmp(number_of(args[1])?) }
+            yes(match name { "lt" => order == .Less, "le" => order != .Greater, "gt" => order == .Greater, _ => order != .Less })
+        },
+        "len" => int(match args[0] {
+            .Str { value } => value.len(),
+            .Object { .. } => json.keys(args[0]).len(),
+            .Null => 0,
+            _ => args[0].len(),
+        }.to_i64()),
+        "index" => {
+            let v = args[0].clone()
+            for i in 1..n {
+                if v.is_object() { v = json.child(v, shown(args[i])) }
+                else {
+                    let at = number_of(args[i])?
+                    if at < 0 || at.to_u64() >= v.len() { fail wrong("index $at is out of range") }
+                    v = v.at(at.to_u64()) ?? .Null
+                }
+            }
+            v
+        },
+        "slice" => {
+            let text = args[0].as_str() ?? ""
+            let from = number_of(args[1])?
+            let to = if n > 2 { number_of(args[2])? } else { text.len().to_i64() }
+            if from < 0 || to < from || to > text.len().to_i64() { fail wrong("the slice is out of range") }
+            let cut_text = std.text.from_utf8_lossy(std.bytes.of_str(text).slice(from.to_u64(), to.to_u64()))
+            textual(cut_text)
+        },
+        "print" => {
+            let out = ""
+            for i in 0..n {
+                // Go puts a space between two values only when neither is text.
+                if i > 0 && args[i].as_str().is_none() && args[i - 1].as_str().is_none() { out.push(" ") }
+                out.push(shown(args[i]))
+            }
+            textual(out)
+        },
+        "println" => {
+            let parts: Vec<str> = []
+            for a in args { parts.push(shown(a)) }
+            textual("${std.text.join(parts, " ")}\n")
+        },
+        "printf" => textual(formatted(shown(args[0]), args.slice(1, n))?),
+        "html" => textual(shown(args[0]).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&#34;").replace("'", "&#39;")),
+        "urlquery" => textual(std.enc.percent_encode(shown(args[0]), .Component)),
+        "ToUpper" => textual(std.text.ascii_upper_str(shown(args[0]))),
+        "ToLower" => textual(std.text.ascii_lower_str(shown(args[0]))),
+        // The whole data set keeps the layout of the json.v1 format.
+        "ToJSON" => textual(if args[0].get_view("_json") is .Some(v) { v.encode() } else { args[0].encode() }),
+        "Title" => textual(titled(shown(args[0]))),
+        _ => fail wrong("there is no function $name"),
+    }
+}
+
+priv fn titled(s: str) -> str {
+    let out: Vec<str> = []
+    for w in s.split(" ") {
+        out.push(if w.is_empty() || w.byte(0) > 127 { w.clone() } else { "${std.text.ascii_upper_str(w[0..1].clone())}${std.text.ascii_lower_str(w[1..].clone())}" })
+    }
+    std.text.join(out, " ")
+}
+
+/// `%s`, `%v`, `%d`, `%q`, `%t` and `%%`, with a width and `-` or `0`.
+priv fn formatted(format: str, args: Vec<std.json.Value>) -> str fails { TemplateError } {
+    let out = ""
+    let next: u64 = 0
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < format.len() {
+        if format.byte(i) != '%' {
+            i += 1
+            continue
+        }
+        out.push(format[from..i])
+        i += 1
+        let left = false
+        let zero = false
+        while i < format.len() && (format.byte(i) == '-' || format.byte(i) == '0') {
+            if format.byte(i) == '-' { left = true } else { zero = true }
+            i += 1
+        }
+        let digits = i
+        while i < format.len() && format.byte(i) >= '0' && format.byte(i) <= '9' { i += 1 }
+        let width: u64 = if digits == i { 0 } else { std.num.parse_u64(format[digits..i]) ?? 0 }
+        if i >= format.len() || width > 1000 { fail wrong("printf has an incomplete format") }
+        let verb = format.byte(i)
+        i += 1
+        from = i
+        if verb == '%' {
+            out.push("%")
+            continue
+        }
+        if !"svdqt".contains(format[i - 1..i]) { fail wrong("printf knows %s, %v, %d, %q and %t only") }
+        if next >= args.len() { fail wrong("printf needs more arguments") }
+        let text = if verb == 'q' { textual(shown(args[next])).encode() } else { shown(args[next]) }
+        next += 1
+        let pad = ""
+        let n = text.len()
+        while n < width {
+            pad.push(if zero && !left { "0" } else { " " })
+            n += 1
+        }
+        out.push(if left { "$text$pad" } else { "$pad$text" })
+    }
+    out.push(format[from..])
+    out
+}
+
+priv fn render_all(nodes: Vec<Node>, dot: std.json.Value, mut s: Scope, mut out: str) fails { TemplateError } {
+    let depth = s.vars.len()
+    for node in nodes {
+        match node {
+            .Text { text } => out.push(text),
+            .Print { name, fresh, pipe } => {
+                let v = run(pipe, dot, s)?
+                if name.is_empty() { out.push(shown(v)) }
+                else if fresh { s.vars.push((name.clone(), v)) }
+                else { s.assign(name, v)? }
+            },
+            .If { name, pipe, then, other } => {
+                let v = run(pipe, dot, s)?
+                let before = s.vars.len()
+                let holds = truth(v)
+                if !name.is_empty() { s.vars.push((name.clone(), v)) }
+                render_all(if holds { then } else { other }, dot, mut s, mut out)?
+                s.vars.truncate(before)
+            },
+            .With { name, pipe, then, other } => {
+                let v = run(pipe, dot, s)?
+                let before = s.vars.len()
+                if !name.is_empty() { s.vars.push((name.clone(), v.clone())) }
+                if truth(v) { render_all(then, v, mut s, mut out)? } else { render_all(other, dot, mut s, mut out)? }
+                s.vars.truncate(before)
+            },
+            .Range { key, item, pipe, then, other } => {
+                let v = run(pipe, dot, s)?
+                let keys = json.keys(v)
+                let count = if v.is_object() { keys.len() } else if v.is_null() { 0 } else { v.len() }
+                for i in 0..count {
+                    let one: std.json.Value = if v.is_object() { json.child(v, keys[i]) } else { v.at(i) ?? .Null }
+                    let before = s.vars.len()
+                    if !key.is_empty() { s.vars.push((key.clone(), if v.is_object() { textual(keys[i]) } else { int(i.to_i64()) })) }
+                    if !item.is_empty() { s.vars.push((item.clone(), one.clone())) }
+                    render_all(then, one, mut s, mut out)?
+                    s.vars.truncate(before)
+                }
+                if count == 0 { render_all(other, dot, mut s, mut out)? }
+            },
+        }
+    }
+    s.vars.truncate(depth)
+}
+
+priv fn Scope.assign(mut s: Scope, name: str, v: std.json.Value) fails { TemplateError } {
+    let i = s.vars.len()
+    while i > 0 {
+        i -= 1
+        if s.vars[i].0 == name {
+            s.vars[i] = (name.clone(), v.clone())
+            return
+        }
+    }
+    fail wrong("the variable $name is not set")
+}
+
+pub fn Template.render(t: Template, data: std.json.Value) -> str fails { TemplateError } {
+    let s = Scope { vars: [("$$", data.clone())] }
+    let out = ""
+    render_all(t.nodes, data, mut s, mut out)?
+    out
+}

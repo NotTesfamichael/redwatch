@@ -1,0 +1,10 @@
+Redwatch
+
+A rewrite in Blood of Watchtower, https://github.com/containrrr/watchtower,
+licensed under the Apache License 2.0. Behaviour, option names and
+notification formats follow the original. No Go source was copied.
+
+Several ideas come from the maintained fork of Watchtower,
+https://github.com/nicholas-fedor/watchtower, also under the Apache License 2.0.
+
+Redwatch is not affiliated with either project.

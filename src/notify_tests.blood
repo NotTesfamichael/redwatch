@@ -1,0 +1,93 @@
+namespace redwatch
+
+priv fn first(url: str, format: Format) -> Post fails { BadTarget } { Target.parse(url)?.posts("T", "line", format)[0].clone() }
+
+test "addresses become the services' own" {
+    assert first("discord://tok@123", .Text)?.url == "https://discord.com/api/webhooks/123/tok"
+    assert first("slack://hook:A-B-C@webhook", .Text)?.url == "https://hooks.slack.com/services/A/B/C"
+    assert first("slack://redwatch@A/B/C", .Text)?.url == "https://hooks.slack.com/services/A/B/C"
+    assert first("telegram://1:abc@telegram?chats=@me,5", .Text)?.url == "https://api.telegram.org/bot1:abc/sendMessage"
+    assert Target.parse("telegram://1:abc@telegram?chats=@me,5")?.posts("", "x", .Text).len() == 2
+    assert first("mattermost://bot@chat.example/tok/town", .Text)?.url == "https://chat.example/hooks/tok"
+    assert first("generic+http://h:1/a/b?x=1&template=json", .Text)?.url == "http://h:1/a/b?x=1"
+}
+
+test "gotify keeps its path and hides its token in a header" {
+    let p = first("gotify://push.example:8443/base/TOKEN?priority=5&disabletls=yes", .Text)?
+    assert p.url == "http://push.example:8443/base/message" && p.headers == [("X-Gotify-Key", "TOKEN")]
+    assert p.body == r#"{"title":"T","message":"line","priority":5}"#
+}
+
+test "ntfy logins and topics" {
+    let p = first("ntfy://me:pw@ntfy.example/alerts", .Text)?
+    assert p.url == "https://ntfy.example/" && p.headers == [("Authorization", "Basic bWU6cHc=")]
+    assert p.body == r#"{"topic":"alerts","title":"T","message":"line"}"#
+}
+
+test "a generic target sends the text as it is" {
+    let p = first("generic://h/x", .Json)?
+    assert p.body == "line" && p.content_type == "application/json"
+    assert first("generic://h/x?template=json", .Text)?.body == r#"{"title":"T","message":"line"}"#
+}
+
+test "bad addresses say why without repeating a secret" {
+    for url in ["discord://", "nope", "smtp://u:hunter2@h/", "smtp://u:hunter2@h:25/?from=a@x&to=b@x&auth=OAuth2", "teams://g@t/hunter2/o?host=evil.example", "telegram://hunter2@telegram", "slack://xoxb:hunter2@C"] {
+        match try Target.parse(url) {
+            .Ok(_) => assert false,
+            .Err(e) => assert !e.why.contains("hunter2"),
+        }
+    }
+}
+
+test "long texts are cut between characters" {
+    assert clip("abc", 3) == "abc" && clip("aéb", 2) == "a..."
+}
+
+priv fn updated() -> Report {
+    Report { entries: [Entry { id: "1", name: "web", image: "web:1", old_image: "sha256:a", new_image: "sha256:b", state: .Updated }] }
+}
+
+test "a failed delivery does not leak the address" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/webhooks/1/SECRET", 500, "")
+        for url in ["discord://SECRET@1", "discord://SECRET@2"] {
+            match try deliver(first(url, .Text)?) {
+                .Ok(_) => assert false,
+                .Err(e) => assert !e.why.is_empty() && !e.why.contains("SECRET"),
+            }
+        }
+    }
+}
+
+test "quiet sessions send nothing" {
+    assert !Report {}.is_news() && updated().is_news()
+    assert Notifier { tag: "home", host: "box" }.title("Redwatch updates") == "[home] Redwatch updates on box"
+}
+
+test "mail addresses" {
+    let t = Target.parse("smtp://me@x.org:p%40ss@mail:465/?fromAddress=a@x.org&toAddresses=b@x.org,c@x.org")?
+    assert t is .Mail { to } && to.user == "me@x.org" && to.password == "p@ss" && to.host == "mail" && to.port == 465 && to.to.len() == 2
+    assert Target.parse("smtp://h:25/?from=a@x&to=b@x&encryption=None")? is .Mail { to } && to.security == .Off && to.user.is_empty()
+    assert Target.parse("smtp://h:25/?from=a@x&to=b@x&useStartTLS=no")? is .Mail { to } && to.security == .Off
+}
+
+test "teams gets a card with a block per line" {
+    let p = first("teams://g@t/alt/own?host=org.webhook.office.com", .Text)?
+    assert p.url == "https://org.webhook.office.com/webhookb2/g@t/IncomingWebhook/alt/own"
+    assert p.body.contains(r#""type":"AdaptiveCard""#) && p.body.contains(r#""text":"line""#)
+    assert first("teams+https://h.example/w?sig=a%2Fb", .Text)?.url == "https://h.example/w?sig=a%2Fb"
+}
+
+priv fn templated(src: str, with_report: bool) -> Notifier fails { TemplateError } {
+    Notifier { format: .Custom, template: .Some(Template.parse(src)?), with_report, host: "box" }
+}
+
+test "templates see the session" {
+    provide { std.Log.Null, std.sys.Clock.Fixed } {
+        assert templated("{{range .}}{{.Level}} {{.Message}}{{end}}", false)?.custom("T", updated()) == "info web (web:1): a updated to b"
+        assert templated("{{.Host}} {{len .Report.All}}{{range .Report.Updated}} {{.Name}} {{.LatestImageID.ShortID}}{{end}}", true)?.custom("T", updated()) == "box 1 web b"
+        assert templated("{{. | ToJSON}}", true)?.custom("T", updated()) == updated().json("T", "box").encode()
+    }
+    templated("{{range .Report.Failed}}{{.Error}}{{end}}", true)?.try_template()?
+    assert (try templated("{{.Report}}", false)?.try_template()) is .Err(_)
+}

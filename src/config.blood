@@ -1,0 +1,364 @@
+/// Command line options and environment variables. Every option has a `REDWATCH_` variable.
+namespace redwatch
+
+pub const VERSION: str = "0.2.0"
+
+/// Keep Docker containers on the newest version of their image.
+@derive(cli.Command)
+@cli.Command(name: "redwatch", about: "Keeps running Docker containers on the newest version of their image.", version: "0.2.0")
+pub struct Args {
+    @cli.Command(positional: true, help: "Containers to watch, by name or regular expression; all when empty")
+    names: Vec<str> = [],
+    @cli.Command(short: "H", env: "DOCKER_HOST", help: "Docker socket: unix:///path or tcp://host:port")
+    host: str = "unix:///var/run/docker.sock",
+    @cli.Command(short: "v", env: "DOCKER_TLS_VERIFY", help: "Reach Docker over TLS with ca.pem, cert.pem and key.pem from DOCKER_CERT_PATH")
+    tlsverify: bool = false,
+    @cli.Command(env: "DOCKER_CERT_PATH", help: "Folder with the certificates for --tlsverify")
+    cert_path: str = "/certs",
+    @cli.Command(short: "a", env: "DOCKER_API_VERSION", help: "Docker API version; agreed with the engine when empty")
+    api_version: str = "",
+    @cli.Command(short: "i", env: "REDWATCH_POLL_INTERVAL", help: "Seconds between checks, or a duration such as 6h (default 24h)")
+    interval: str = "",
+    @cli.Command(short: "s", env: "REDWATCH_SCHEDULE", help: "Cron expression with five fields, or six with seconds first")
+    schedule: str = "",
+    @cli.Command(short: "t", env: "REDWATCH_TIMEOUT", help: "How long a container gets to stop")
+    stop_timeout: str = "10s",
+    @cli.Command(env: "REDWATCH_COOLDOWN_DELAY", help: "Ignore images younger than this, such as 24h or 3d")
+    cooldown_delay: str = "0",
+    @cli.Command(env: "REDWATCH_SETTLE_TIME", help: "How long a new container must keep running before the old one is removed")
+    settle_time: str = "5s",
+    @cli.Command(env: "REDWATCH_UPDATE_ON_START", help: "Also check right after starting")
+    update_on_start: bool = false,
+    @cli.Command(env: "REDWATCH_NO_PULL", help: "Only look at images already downloaded")
+    no_pull: bool = false,
+    @cli.Command(env: "REDWATCH_NO_RESTART", help: "Remove outdated containers and let something else start them")
+    no_restart: bool = false,
+    @cli.Command(env: "REDWATCH_NO_STARTUP_MESSAGE", help: "Do not send a notification on start")
+    no_startup_message: bool = false,
+    @cli.Command(short: "c", env: "REDWATCH_CLEANUP", help: "Remove old images after an update")
+    cleanup: bool = false,
+    @cli.Command(env: "REDWATCH_REMOVE_VOLUMES", help: "Give updated containers new anonymous volumes and delete the old ones")
+    remove_volumes: bool = false,
+    @cli.Command(short: "e", env: "REDWATCH_LABEL_ENABLE", help: "Only watch containers with the enable label")
+    label_enable: bool = false,
+    @cli.Command(short: "x", env: "REDWATCH_DISABLE_CONTAINERS", help: "Containers to leave alone, separated by commas")
+    disable_containers: str = "",
+    @cli.Command(short: "l", env: "REDWATCH_LOG_FORMAT", help: "auto, logfmt, pretty or json")
+    log_format: str = "auto",
+    @cli.Command(env: "REDWATCH_LOG_LEVEL", help: "error, warn, info, debug or trace")
+    log_level: str = "info",
+    @cli.Command(short: "d", env: "REDWATCH_DEBUG", help: "Same as --log-level debug")
+    debug: bool = false,
+    @cli.Command(env: "REDWATCH_TRACE", help: "Same as --log-level trace")
+    trace: bool = false,
+    @cli.Command(short: "m", env: "REDWATCH_MONITOR_ONLY", help: "Report new images without updating")
+    monitor_only: bool = false,
+    @cli.Command(short: "R", env: "REDWATCH_RUN_ONCE", help: "Check once and exit")
+    run_once: bool = false,
+    @cli.Command(env: "REDWATCH_INCLUDE_RESTARTING", help: "Also watch restarting containers")
+    include_restarting: bool = false,
+    @cli.Command(short: "S", env: "REDWATCH_INCLUDE_STOPPED", help: "Also watch created and stopped containers")
+    include_stopped: bool = false,
+    @cli.Command(env: "REDWATCH_REVIVE_STOPPED", help: "Start stopped containers once updated")
+    revive_stopped: bool = false,
+    @cli.Command(env: "REDWATCH_LIFECYCLE_HOOKS", help: "Run the commands in lifecycle labels")
+    enable_lifecycle_hooks: bool = false,
+    @cli.Command(env: "REDWATCH_ROLLING_RESTART", help: "Replace containers one at a time")
+    rolling_restart: bool = false,
+    @cli.Command(env: "REDWATCH_LABEL_TAKE_PRECEDENCE", help: "Let labels override options")
+    label_take_precedence: bool = false,
+    @cli.Command(env: "REDWATCH_SCOPE", help: "Only watch containers with this scope label; none for those without")
+    scope: str = "",
+    @cli.Command(env: "REDWATCH_WARN_ON_HEAD_FAILURE", help: "always, auto or never")
+    warn_on_head_failure: str = "auto",
+    @cli.Command(env: "REDWATCH_HTTP_API_UPDATE", help: "Serve /v1/update")
+    http_api_update: bool = false,
+    @cli.Command(env: "REDWATCH_HTTP_API_METRICS", help: "Serve /v1/metrics for Prometheus")
+    http_api_metrics: bool = false,
+    @cli.Command(env: "REDWATCH_HTTP_API_TOKEN", help: "Bearer token the API asks for, or a file holding it")
+    http_api_token: str = "",
+    @cli.Command(env: "REDWATCH_HTTP_API_PERIODIC_POLLS", help: "Keep checking on schedule while /v1/update is on")
+    http_api_periodic_polls: bool = false,
+    @cli.Command(env: "REDWATCH_HTTP_API_PORT", help: "API port")
+    http_api_port: u16 = 8080,
+    @cli.Command(env: "REDWATCH_NOTIFICATION_URL", help: "Where to send notifications; repeat or separate with spaces")
+    notification_url: Vec<str> = [],
+    @cli.Command(env: "REDWATCH_NOTIFICATION_TEMPLATE", help: "default, porcelain.v1.summary-no-log, json.v1, a Go template, or a file holding one")
+    notification_template: str = "default",
+    @cli.Command(env: "REDWATCH_NOTIFICATION_REPORT", help: "Give the template the session report, not just lines of news")
+    notification_report: bool = false,
+    @cli.Command(env: "REDWATCH_NOTIFICATION_TITLE_TAG", help: "Text in brackets at the start of titles")
+    notification_title_tag: str = "",
+    @cli.Command(env: "REDWATCH_NOTIFICATION_SKIP_TITLE", help: "Send no titles")
+    notification_skip_title: bool = false,
+    @cli.Command(env: "REDWATCH_NOTIFICATIONS_HOSTNAME", help: "Host name used in titles")
+    notifications_hostname: str = "",
+    @cli.Command(env: "REDWATCH_NOTIFICATIONS_LEVEL", help: "warn or error sends only failures")
+    notifications_level: str = "info",
+    @cli.Command(env: "REDWATCH_NOTIFICATIONS_DELAY", help: "Seconds to wait before sending")
+    notifications_delay: u64 = 0,
+    @cli.Command(short: "n", env: "REDWATCH_NOTIFICATIONS", help: "Older way to choose email, slack, msteams or gotify")
+    notifications: Vec<str> = [],
+    @cli.Command(env: "REDWATCH_NOTIFICATION_SLACK_HOOK_URL", help: "Slack or Discord webhook address")
+    notification_slack_hook_url: str = "",
+    @cli.Command(env: "REDWATCH_NOTIFICATION_SLACK_IDENTIFIER", help: "Sender name, for older Slack webhooks")
+    notification_slack_identifier: str = "",
+    @cli.Command(env: "REDWATCH_NOTIFICATION_SLACK_CHANNEL", help: "Channel, for older Slack webhooks")
+    notification_slack_channel: str = "",
+    @cli.Command(env: "REDWATCH_NOTIFICATION_SLACK_ICON_EMOJI", help: "Emoji icon, for older Slack webhooks")
+    notification_slack_icon_emoji: str = "",
+    @cli.Command(env: "REDWATCH_NOTIFICATION_SLACK_ICON_URL", help: "Icon address, for older Slack webhooks")
+    notification_slack_icon_url: str = "",
+    @cli.Command(env: "REDWATCH_NOTIFICATION_MSTEAMS_HOOK_URL", help: "Teams webhook address")
+    notification_msteams_hook: str = "",
+    @cli.Command(env: "REDWATCH_NOTIFICATION_EMAIL_FROM", help: "Sender of emails")
+    notification_email_from: str = "",
+    @cli.Command(env: "REDWATCH_NOTIFICATION_EMAIL_TO", help: "Receivers of emails, separated by commas")
+    notification_email_to: str = "",
+    @cli.Command(env: "REDWATCH_NOTIFICATION_EMAIL_SERVER", help: "Mail server")
+    notification_email_server: str = "",
+    @cli.Command(env: "REDWATCH_NOTIFICATION_EMAIL_SERVER_PORT", help: "Mail server port")
+    notification_email_server_port: u16 = 25,
+    @cli.Command(env: "REDWATCH_NOTIFICATION_EMAIL_SERVER_USER", help: "Mail server user")
+    notification_email_server_user: str = "",
+    @cli.Command(env: "REDWATCH_NOTIFICATION_EMAIL_SERVER_PASSWORD", help: "Mail server password, or a file holding it")
+    notification_email_server_password: str = "",
+    @cli.Command(env: "REDWATCH_NOTIFICATION_EMAIL_SERVER_TLS_SKIP_VERIFY", help: "Send emails without TLS")
+    notification_email_server_tls_skip_verify: bool = false,
+    @cli.Command(env: "REDWATCH_NOTIFICATION_EMAIL_SUBJECTTAG", help: "Same as --notification-title-tag")
+    notification_email_subjecttag: str = "",
+    @cli.Command(env: "REDWATCH_NOTIFICATION_EMAIL_DELAY", help: "Same as --notifications-delay")
+    notification_email_delay: u64 = 0,
+    @cli.Command(env: "REDWATCH_NOTIFICATION_GOTIFY_URL", help: "Gotify server address")
+    notification_gotify_url: str = "",
+    @cli.Command(env: "REDWATCH_NOTIFICATION_GOTIFY_TOKEN", help: "Gotify application token")
+    notification_gotify_token: str = "",
+    @cli.Command(short: "P", env: "REDWATCH_PORCELAIN", help: "Check once and print results for scripts; the only version is v1")
+    porcelain: str = "",
+    @cli.Command(env: "REDWATCH_NO_COLOR", help: "Same as --log-format logfmt")
+    no_color: bool = false,
+    @cli.Command(help: "Exit with 0 when Docker can be reached")
+    health_check: bool = false,
+}
+
+/// An empty variable counts as unset, and a switch takes any usual spelling of yes and no.
+pub layer TidyEnv: std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> { lookup(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if lookup(name) is .Some(v) { .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(v))) } else { .None }
+    }
+    ..
+}
+
+/// The variables that are switches.
+const SWITCHES: [str; 25] = [
+    "REDWATCH_NO_COLOR",
+    "REDWATCH_NOTIFICATION_REPORT",
+    "REDWATCH_NOTIFICATION_EMAIL_SERVER_TLS_SKIP_VERIFY",
+    "DOCKER_TLS_VERIFY",
+    "REDWATCH_UPDATE_ON_START",
+    "REDWATCH_NO_PULL",
+    "REDWATCH_NO_RESTART",
+    "REDWATCH_NO_STARTUP_MESSAGE",
+    "REDWATCH_CLEANUP",
+    "REDWATCH_REMOVE_VOLUMES",
+    "REDWATCH_LABEL_ENABLE",
+    "REDWATCH_DEBUG",
+    "REDWATCH_TRACE",
+    "REDWATCH_MONITOR_ONLY",
+    "REDWATCH_RUN_ONCE",
+    "REDWATCH_INCLUDE_RESTARTING",
+    "REDWATCH_INCLUDE_STOPPED",
+    "REDWATCH_REVIVE_STOPPED",
+    "REDWATCH_LIFECYCLE_HOOKS",
+    "REDWATCH_ROLLING_RESTART",
+    "REDWATCH_LABEL_TAKE_PRECEDENCE",
+    "REDWATCH_HTTP_API_UPDATE",
+    "REDWATCH_HTTP_API_METRICS",
+    "REDWATCH_HTTP_API_PERIODIC_POLLS",
+    "REDWATCH_NOTIFICATION_SKIP_TITLE",
+]
+
+priv fn lookup(name: str) -> Option<str> needs { std.sys.Env } {
+    let found = std.sys.Env.var(name) ?? ""
+    if found.is_empty() { return .None }
+    for s in SWITCHES {
+        if s == name {
+            if parse_bool(found) is .Some(on) { return .Some("$on") }
+        }
+    }
+    .Some(found)
+}
+
+pub struct BadConfig { pub message: str }
+
+priv fn bad(message: str) -> BadConfig { BadConfig { message: message.clone() } }
+
+/// The value itself, or the contents of the file it names, for secrets mounted as files.
+pub fn secret(value: str) -> str needs { std.sys.Fs } {
+    if !value.starts_with("/") { return value.clone() }
+    let text: Option<str> = try std.sys.Fs.read_text(value)
+    if text is .Some(t) { t.trim() } else { value.clone() }
+}
+
+/// Words separated by spaces or line breaks, and by commas too when `commas`.
+pub fn words(items: Vec<str>, commas: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        let flat = item.replace("\n", " ").replace("\t", " ")
+        if commas { flat = flat.replace(",", " ") }
+        for w in flat.split(" ") {
+            if !w.is_empty() { out.push(w.clone()) }
+        }
+    }
+    out
+}
+
+priv fn duration_ms(name: str, text: str) -> u64 fails { BadConfig } {
+    parse_duration_ms(text) catch { _ => fail bad("--$name must be a duration such as 90s, 6h or 1d, not $text") }
+}
+
+pub fn Args.options(a: Args) -> Options fails { BadConfig } {
+    if a.rolling_restart && a.monitor_only { fail bad("--rolling-restart and --monitor-only cannot be combined") }
+    let head: HeadWarning = match a.warn_on_head_failure {
+        "always" => .Always,
+        "auto" => .Auto,
+        "never" => .Never,
+        _ => fail bad("--warn-on-head-failure must be always, auto or never"),
+    }
+    Options {
+        cleanup: a.cleanup, no_pull: a.no_pull, no_restart: a.no_restart, monitor_only: a.monitor_only,
+        label_precedence: a.label_take_precedence, rolling: a.rolling_restart, hooks: a.enable_lifecycle_hooks,
+        remove_volumes: a.remove_volumes, include_stopped: a.include_stopped || a.revive_stopped,
+        include_restarting: a.include_restarting, revive_stopped: a.revive_stopped, run_once: a.single_run(),
+        stop_timeout_s: (duration_ms("stop-timeout", a.stop_timeout)? + 999) / 1000,
+        cooldown_ms: duration_ms("cooldown-delay", a.cooldown_delay)?, head_warning: head,
+        settle_ms: duration_ms("settle-time", a.settle_time)?,
+    }
+}
+
+/// The client certificate is optional; without the authority's nothing could be checked.
+pub fn Args.tls_files(a: Args) -> Option<TlsFiles> needs { std.sys.Fs } fails { BadConfig } {
+    if !a.tlsverify { return .None }
+    let dir = a.cert_path.clone()
+    if !is_file("$dir/ca.pem") { fail bad("--tlsverify needs $dir/ca.pem; DOCKER_CERT_PATH sets the folder") }
+    let own = is_file("$dir/cert.pem")
+    .Some(TlsFiles { ca: "$dir/ca.pem", cert: if own { "$dir/cert.pem" } else { "" }, key: if own { "$dir/key.pem" } else { "" } })
+}
+
+pub fn Args.single_run(a: Args) -> bool { a.run_once || !a.porcelain.is_empty() }
+
+pub fn Args.filter(a: Args) -> Filter {
+    Filter { names: a.names.clone(), disabled: words([a.disable_containers.clone()], true), label_enable: a.label_enable, scope_name: a.scope.clone() }
+}
+
+pub fn Args.timing(a: Args) -> Timing fails { BadConfig } {
+    if !a.schedule.is_empty() && !a.interval.is_empty() { fail bad("--interval and --schedule cannot be combined") }
+    let text = if !a.schedule.is_empty() { a.schedule.clone() }
+        else if a.interval.is_empty() { "@every 24h" }
+        else { "@every ${a.interval}" }
+    Timing.parse(text) catch { e => fail bad("the schedule ${e.text} is not valid: ${e.why}") }
+}
+
+pub fn Args.level(a: Args) -> std.log.Level fails { BadConfig } {
+    if a.trace { return .Trace }
+    if a.debug { return .Debug }
+    // Porcelain output is for scripts, so only problems are worth a line next to it.
+    if !a.porcelain.is_empty() && a.log_level == "info" { return .Warn }
+    match a.log_level {
+        "trace" => .Trace,
+        "debug" => .Debug,
+        "info" => .Info,
+        "warn" | "warning" => .Warn,
+        "error" | "fatal" | "panic" => .Error,
+        _ => fail bad("--log-level must be error, warn, info, debug or trace"),
+    }
+}
+
+pub fn Args.log_config(a: Args) -> log.Stderr.Config fails { BadConfig } {
+    let format: log.Stderr.Format = match std.text.ascii_lower_str(a.log_format) {
+        "auto" => if a.no_color { .Text } else { .Auto },
+        "logfmt" => .Text,
+        "pretty" => .Pretty,
+        "json" => .Json,
+        _ => fail bad("--log-format must be auto, logfmt, pretty or json"),
+    }
+    log.Stderr.Config { format, min_level: a.level()? }
+}
+
+/// Settings that ask for something this version cannot do stop the start, so nobody waits for a
+/// notification that never comes.
+pub fn Args.validate(a: Args) fails { BadConfig } {
+    if !a.porcelain.is_empty() && a.porcelain != "v1" { fail bad("the only porcelain version is v1") }
+    if (a.http_api_update || a.http_api_metrics) && a.http_api_token.is_empty() {
+        fail bad("the HTTP API needs --http-api-token")
+    }
+    for name in a.names {
+        let _ = regex.Matcher.compile(name, regex.CompileOptions {}) catch { _ => fail bad("$name is neither a container name nor a valid regular expression") }
+    }
+    for kind in words(a.notifications, true) {
+        if !words(["email msteams slack gotify shoutrrr"], false).contains(kind) { fail bad("unknown notification type $kind") }
+    }
+}
+
+pub fn Args.format(a: Args) -> Format {
+    match a.notification_template {
+        "default" | "" => .Text,
+        "porcelain.v1.summary-no-log" => .Porcelain,
+        "json.v1" => .Json,
+        _ => .Custom,
+    }
+}
+
+pub fn Args.template(a: Args) -> Option<Template> needs { std.sys.Fs } fails { BadConfig } {
+    if a.format() != .Custom { return .None }
+    .Some(Template.parse(secret(a.notification_template)) catch { e => fail bad("the notification template is not valid: ${e.message}") })
+}
+
+pub fn Args.targets(a: Args) -> Vec<Target> needs { std.sys.Fs } fails { BadConfig } {
+    let out: Vec<Target> = []
+    for raw in words(a.notification_url, false) {
+        // A file may hold several addresses.
+        for url in words([secret(raw)], false) { out.push(target_of(url)?) }
+    }
+    let old = words(a.notifications, true)
+    if old.contains("slack") {
+        let hook = secret(a.notification_slack_hook_url)
+        if !hook.starts_with("https://") { fail bad("slack notifications need --notification-slack-hook-url") }
+        // Discord accepts Slack messages at the same address with this ending.
+        if hook.contains("discord") && hook.ends_with("/slack") { out.push(Target.Discord { url: hook[0..hook.len() - 6].clone() }) }
+        else { out.push(Target.Slack { url: hook, look: [
+            ("username", a.notification_slack_identifier.clone()), ("channel", a.notification_slack_channel.clone()),
+            ("icon_emoji", a.notification_slack_icon_emoji.clone()), ("icon_url", a.notification_slack_icon_url.clone()),
+        ] }) }
+    }
+    if old.contains("msteams") {
+        let hook = secret(a.notification_msteams_hook)
+        if !hook.starts_with("https://") { fail bad("msteams notifications need --notification-msteams-hook") }
+        out.push(Target.Teams { url: hook })
+    }
+    if old.contains("email") {
+        let to = words([a.notification_email_to.clone()], true)
+        let from = a.notification_email_from.clone()
+        if a.notification_email_server.is_empty() || !is_address(from) || to.is_empty() || to.any({ x => !is_address(x) }) {
+            fail bad("email notifications need --notification-email-server, --notification-email-from and --notification-email-to")
+        }
+        out.push(Target.Mail { to: Mailbox {
+            host: a.notification_email_server.clone(), port: a.notification_email_server_port, user: a.notification_email_server_user.clone(),
+            password: secret(a.notification_email_server_password), from, to,
+            security: if a.notification_email_server_tls_skip_verify { .Off } else { .Auto },
+        } })
+    }
+    if old.contains("gotify") {
+        let base = a.notification_gotify_url.clone()
+        let token = secret(a.notification_gotify_token)
+        if !base.starts_with("http") || token.is_empty() { fail bad("gotify notifications need --notification-gotify-url and --notification-gotify-token") }
+        if base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+        out.push(Target.Gotify { url: "$base/message", token, priority: 0 })
+    }
+    out
+}
+
+priv fn target_of(url: str) -> Target fails { BadConfig } {
+    Target.parse(url) catch { e => fail bad(e.why) }
+}

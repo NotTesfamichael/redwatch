@@ -1,0 +1,34 @@
+namespace redwatch
+
+test "names match exactly, with a slash, or as a whole-name pattern" {
+    let c = sample("web-1")
+    assert Filter {}.accepts(c)
+    assert Filter { names: ["web-1"] }.accepts(c) && Filter { names: ["/web-1"] }.accepts(c)
+    assert Filter { names: ["web-.*"] }.accepts(c)
+    assert !Filter { names: ["web"] }.accepts(c)
+    assert !Filter { names: ["a|web"] }.accepts(c)
+    assert !Filter { disabled: ["web-1"] }.accepts(c)
+}
+
+test "the enable label decides" {
+    let on = sample("a", r#"{"Labels":{"redwatch.enable":"true"}}"#)
+    let off = sample("b", r#"{"Labels":{"redwatch.enable":"false"}}"#)
+    assert Filter { label_enable: true }.accepts(on) && !Filter { label_enable: true }.accepts(sample("c"))
+    assert !Filter {}.accepts(off)
+}
+
+test "scope none means no scope" {
+    let scoped = sample("a", r#"{"Labels":{"redwatch.scope":"x"}}"#)
+    assert Filter { scope_name: "x" }.accepts(scoped) && !Filter { scope_name: "none" }.accepts(scoped)
+    assert Filter { scope_name: "none" }.accepts(sample("b")) && Filter {}.accepts(scoped)
+}
+
+test "an image filter ignores the tag but not a registry port" {
+    let c = sample("a", r#"{"Image":"localhost:5000/app:2"}"#)
+    assert Filter { images: ["localhost:5000/app"] }.accepts(c)
+    assert !Filter { images: ["localhost"] }.accepts(c)
+}
+
+test "compose run containers are left alone" {
+    assert !Filter {}.accepts(sample("a", r#"{"Labels":{"com.docker.compose.oneoff":"True"}}"#))
+}
