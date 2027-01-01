@@ -15,6 +15,8 @@ docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
   redwatch --run-once --monitor-only
 ```
 
+A line such as `Skipping ...: could not pull the image` for Redwatch itself is expected. It checks its own container too, and an image you built yourself is in no registry. The same goes for your other home-made images. Add `--label redwatch.enable=false` to such a container to leave it out.
+
 ## Let it run
 
 ```sh
