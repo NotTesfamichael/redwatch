@@ -9,6 +9,8 @@
   When a new version fails, it puts the old one back.
 </p>
 
+<p align="center"><a href="https://redwatch-five.vercel.app">Documentation</a></p>
+
 Redwatch checks the registry for newer images, pulls them, and recreates your containers with the same
 settings. The old container waits beside the new one until the new one has proved it can run.
 
@@ -41,13 +43,13 @@ Access to the Docker socket is as good as root on the host. Give it to nothing y
 
 ## Documentation
 
-- [Quickstart](docs/guide/quickstart.md) and [how an update works](docs/guide/updates.md)
-- [Choose containers](docs/guide/containers.md), [schedule](docs/guide/schedule.md),
-  [private registries](docs/guide/registries.md), [remote Docker](docs/guide/remote.md),
-  [hooks](docs/guide/hooks.md), [secrets](docs/guide/secrets.md)
-- [Notifications](docs/notifications/index.md): Discord, Slack, Teams, Telegram, email and more
-- [Options](docs/reference/options.md), [labels](docs/reference/labels.md), [HTTP API](docs/reference/api.md)
-- [Troubleshooting](docs/guide/troubleshooting.md)
+- [Quickstart](https://redwatch-five.vercel.app/guide/quickstart) and [how an update works](https://redwatch-five.vercel.app/guide/updates)
+- [Choose containers](https://redwatch-five.vercel.app/guide/containers), [schedule](https://redwatch-five.vercel.app/guide/schedule),
+  [private registries](https://redwatch-five.vercel.app/guide/registries), [remote Docker](https://redwatch-five.vercel.app/guide/remote),
+  [hooks](https://redwatch-five.vercel.app/guide/hooks), [secrets](https://redwatch-five.vercel.app/guide/secrets)
+- [Notifications](https://redwatch-five.vercel.app/notifications/): Discord, Slack, Teams, Telegram, email and more
+- [Options](https://redwatch-five.vercel.app/reference/options), [labels](https://redwatch-five.vercel.app/reference/labels), [HTTP API](https://redwatch-five.vercel.app/reference/api)
+- [Troubleshooting](https://redwatch-five.vercel.app/guide/troubleshooting)
 
 ## Compared with Watchtower
 
@@ -63,8 +65,8 @@ Watchtower made this kind of tool popular, and is no longer maintained. A
 | Image signatures, Git monitoring and more | No | Yes | No |
 | Written in | Go | Go | Blood |
 
-The fork is the safe choice today. [The full comparison](docs/about/comparison.md) has sizes and the
-details, and [the move guide](docs/guide/migrate.md) lists what to rename.
+The fork is the safe choice today. [The full comparison](https://redwatch-five.vercel.app/about/comparison) has sizes and the
+details, and [the move guide](https://redwatch-five.vercel.app/guide/migrate) lists what to rename.
 
 ## Written in Blood
 
@@ -78,7 +80,7 @@ priv fn stop(c: Container, o: Options) needs { Docker } fails { DockerError } {
 ```
 
 So no failed step can be forgotten, and the tests run whole updates against a Docker that exists only in
-memory. [What Blood brings, and what it costs](docs/about/blood.md).
+memory. [What Blood brings, and what it costs](https://redwatch-five.vercel.app/about/blood).
 
 ## Work on it
 
