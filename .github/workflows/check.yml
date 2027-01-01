@@ -12,7 +12,7 @@ jobs:
   code:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
       - name: Install Blood
         run: |
@@ -25,10 +25,11 @@ jobs:
   image:
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         platform: [linux/amd64, linux/arm64]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: docker buildx build --platform ${{ matrix.platform }} --load -t redwatch .
       - if: matrix.platform == 'linux/amd64'
         run: docker run --rm redwatch --version
@@ -38,8 +39,8 @@ jobs:
       run:
         working-directory: docs
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm

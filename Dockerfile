@@ -14,8 +14,12 @@ COPY src ./src
 RUN case "$TARGETARCH" in amd64) cpu=x86_64 ;; arm64) cpu=aarch64 ;; *) echo "no build for $TARGETARCH" >&2; exit 1 ;; esac; \
     BLOOD_CPU=generic blood build redwatch.main --target "$cpu-unknown-linux-gnu" -o /redwatch
 
-FROM debian:trixie-slim AS openssl
-RUN apt-get update && apt-get install -y --no-install-recommends openssl
+# Unpacks the target's package without running anything from it.
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS openssl
+ARG TARGETARCH
+WORKDIR /tmp
+RUN dpkg --add-architecture "$TARGETARCH" && apt-get update && apt-get download "openssl:$TARGETARCH" && \
+    dpkg-deb -x openssl_*.deb /openssl
 
 # Brings glibc, the OpenSSL libraries, CA certificates and time zones, and nothing else.
 FROM gcr.io/distroless/cc-debian13
@@ -23,7 +27,7 @@ LABEL org.opencontainers.image.title="redwatch" \
       org.opencontainers.image.licenses="Apache-2.0" \
       redwatch.instance="true"
 # Carries Docker over TLS and email.
-COPY --from=openssl /usr/bin/openssl /usr/bin/openssl
+COPY --from=openssl /openssl/usr/bin/openssl /usr/bin/openssl
 COPY --from=build /redwatch /redwatch
 HEALTHCHECK --interval=60s --timeout=15s CMD ["/redwatch", "--health-check"]
 ENTRYPOINT ["/redwatch"]
