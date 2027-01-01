@@ -144,6 +144,16 @@ test "an update can wait even when the engine forgets unnamed images" {
     }
 }
 
+test "a failed pull leaves no extra name on the image" {
+    let w = world([("web", "web", "{}", "{}")], ["web"])
+    w.forgets = true
+    w.broken.push("pull web:latest")
+    provide { SilentRegistry, FakeDocker(move w) } {
+        assert go(Options {})?.count(.Skipped) == 1 && summary() == ["web=old-web"]
+        assert json.keys(FakeCtrl.world().images) == ["web:latest"]
+    }
+}
+
 test "hooks run around an update and code 75 postpones it" {
     let labels = r#"{"redwatch.lifecycle.pre-update":"before","redwatch.lifecycle.post-update":"after"}"#
     provide { SilentRegistry, FakeDocker(world([("web", "web", labels.clone(), "{}")], ["web"])) } {

@@ -160,7 +160,11 @@ priv fn newest_image(c: Container, o: Options) -> str
             Docker.pull(name, login.docker_header(image.domain)) catch {
                 e => {
                     // An image no registry ever served was built here, and a newer build still counts.
-                    if !known.is_empty() { fail Skip { why: "could not pull the image: ${e.message}" } }
+                    if !known.is_empty() {
+                        // The image still has its own name, so it needs no other.
+                        if image_info(name) is .Some(now) { if json.text(now, "Id") == c.image_id() { release_image(c.image_id()) } }
+                        fail Skip { why: "could not pull the image: ${e.message}" }
+                    }
                     std.Log.debug("$name looks like a local build: ${e.message}")
                 },
             }
